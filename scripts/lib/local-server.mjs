@@ -116,7 +116,13 @@ export function createAuthHandler(opts = {}) {
           : `请手动打开手机上的步道乐跑，点「${ch}」`
         task.trace.push(task.message)
 
-        const baselineRun = await loginFromDevice({ adb: opts.adb, serial: dev.serial, uid: task.uid, verify: true, refresh: true })
+        const baselineRun = await loginFromDevice({ adb: opts.adb, serial: dev.serial, uid: task.uid, verify: true, refresh: false })
+        if (!baselineRun.ok && baselineRun.code === 'NO_ROOT') {
+          task.state = 'fail'
+          task.message = baselineRun.error
+          task.trace.push(baselineRun.hint || '')
+          return
+        }
         if (baselineRun.ok) {
           await settle(task, { ...baselineRun, verified: true })
           task.message = `设备里已有有效会话，无需重新登录（${task.session?.nick_name || task.session?.uid}）`
@@ -127,8 +133,14 @@ export function createAuthHandler(opts = {}) {
 
         const deadline = Date.now() + timeoutSec * 1000
         while (Date.now() < deadline) {
-          const r = await loginFromDevice({ adb: opts.adb, serial: dev.serial, uid: task.uid, verify: true, refresh: true })
+          const r = await loginFromDevice({ adb: opts.adb, serial: dev.serial, uid: task.uid, verify: true, refresh: false })
           task.trace = r.trace ?? task.trace
+          if (!r.ok && r.code === 'NO_ROOT') {
+            task.state = 'fail'
+            task.message = r.error
+            task.trace.push(r.hint || '')
+            return
+          }
           if (r.ok) {
             await settle(task, { ...r, verified: true })
             return
@@ -152,7 +164,7 @@ export function createAuthHandler(opts = {}) {
         serial: task.serial,
         uid: task.uid,
         verify: task.verify !== false,
-        refresh: task.refresh !== false,
+        refresh: task.refresh === true,
       })
       if (r.ok) await settle(task, r)
       else await settle(task, r)
@@ -249,7 +261,7 @@ export function createAuthHandler(opts = {}) {
           serial: body.serial || undefined,
 //⁠​‌‌‌​​‌‌‍​‌‌​‌​​‌‍​‌‌​​‌‌‌‍​​‌​‌‌‌‌‍​​‌‌​​​‌‍​‌‌‌‌‌​​‍​​‌‌‌​​‌‍​​‌‌‌​​​‍​​‌‌​‌​‌‍​‌‌​​‌​​‍​​‌‌​‌‌​‍​‌‌​​‌‌​‍​‌‌​​‌​​‍​‌‌​​‌​‌‍​​‌‌​‌​‌‍​​‌‌‌​​‌‍​‌‌​​​‌​‍​​‌‌​‌‌​‍​​‌‌​‌​‌‍​​‌‌‌​​​‍​​‌‌‌​​​‍​​‌‌​​‌‌‍⁣
           verify: body.verify !== false,
-          refresh: body.refresh !== false,
+          refresh: body.refresh === true,
           state: 'running',
           message: '开始采集…',
           trace: [],

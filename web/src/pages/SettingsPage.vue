@@ -2,7 +2,7 @@
 import { computed, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { clearAll, hasFingerprint, missingFingerprint, saveSettings, setSession, store } from '../store'
-import { deleteSession, errorText, syncSession } from '../api'
+import { deleteSession, errorHint, errorText, refreshSession, syncSession } from '../api'
 import { ellipsis } from '../lib/format'
 import { noticeMuted as noticeIsMuted, unmuteNotice } from '../lib/notice-state'
 import { toast } from '../lib/toast'
@@ -25,6 +25,7 @@ const form = reactive({
 
 const confirmOpen = ref(false)
 const syncing = ref(false)
+const refreshing = ref(false)
 const clearing = ref(false)
 const noticeOpen = ref(false)
 const noticeOff = ref(noticeIsMuted())
@@ -91,9 +92,37 @@ async function pullFromDevice(): Promise<void> {
       toast('已从设备读取指纹，请核对后保存', 'success')
     }
   } catch (e) {
-    toast(`读取设备指纹失败：${e instanceof Error ? e.message : String(e)}`, 'danger')
+    const code = (e as { code?: string }).code
+    const hint = errorHint(e)
+    toast(
+      code === 'NO_ROOT'
+        ? `读取设备指纹失败：${hint || 'adb shell 未获得 root，在 Magisk/KernelSU 给「Shell」授权后重试'}`
+        : `读取设备指纹失败：${e instanceof Error ? e.message : String(e)}`,
+      'danger',
+    )
   } finally {
     syncing.value = false
+  }
+}
+
+// 显式续期：只有点这个按钮才会调用 Login/RefreshToken（同步流程默认不再自动刷新，避免和手机 App 抢 refresh_token）
+async function doRefresh(): Promise<void> {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    const result = await refreshSession()
+    setSession(result.data.session, result.data.profile ?? store.profile)
+    toast('会话已续期', 'success')
+  } catch (e) {
+    const code = (e as { code?: string }).code
+    toast(
+      code === 'NO_REFRESH_TOKEN'
+        ? '本地没有 refresh_token，请在手机上重新登录后点「从本地桥同步」'
+        : `续期失败：${errorText(e)}`,
+      'danger',
+    )
+  } finally {
+    refreshing.value = false
   }
 }
 
@@ -232,6 +261,7 @@ async function doClear(): Promise<void> {
           </div>
 
           <template #footer>
+            <UiButton variant="secondary" size="sm" :loading="refreshing" @click="doRefresh">续期会话</UiButton>
             <UiButton variant="danger" size="sm" :loading="clearing" @click="confirmOpen = true">清除会话</UiButton>
           </template>
         </UiCard>

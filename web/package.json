@@ -1,7 +1,7 @@
 {
   "name": "lepao-web",
   "private": true,
-  "version": "1.3.0",
+  "version": "1.4.0",
   "type": "module",
   "description": "步道乐跑 Web 客户端 —— 数据概览 / 记录查询 / 轨迹回放 / 手绘路径模拟跑步",
   "scripts": {

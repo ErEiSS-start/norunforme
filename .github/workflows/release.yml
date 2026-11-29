@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要发布的 tag（必须已推送，例如 1.4.0）
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '24.x'
+
+jobs:
+  release:
+    name: 构建并发布
+    runs-on: windows-latest
+    steps:
+      - name: 取出源码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+
+      - name: 版本号自检（tag ↔ 各处版本号）
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}" -replace '^v', ''
+          Write-Host "发布 tag：$tag"
+          node tools/check-version.mjs $tag
+
+      - name: 安装依赖
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          npm ci --prefix web --no-audit --no-fund
+        env:
+          CI: 'true'
+
+      - name: 构建前端 + 单文件 exe
+        shell: pwsh
+        run: npm run build:exe
+
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/lepao.exe)) { throw 'dist/lepao.exe 不存在' }
+          $mb = [math]::Round((Get-Item dist/lepao.exe).Length / 1MB, 1)
+          Write-Host "lepao.exe  ${mb} MB"
+          if ($mb -lt 40) { throw "lepao.exe 只有 ${mb} MB，疑似构建不完整" }
+          if (-not (Test-Path dist/README.txt)) { throw 'dist/README.txt 不存在' }
+          if (-not (Test-Path dist/analysis/frida/runner.py)) { throw 'dist/analysis 未随包复制' }
+
+      - name: 打包 zip 与校验和
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $zip = "lepao-$ver-win-x64.zip"
+          # 显式列举要进包的东西：不要 dist/data（本地跑过 exe 会留下登录态）
+          $items = @(
+            'dist/lepao.exe',
+            'dist/README.txt',
+            'dist/.lepao-sig.json',
+            'dist/analysis',
+            'dist/platform-tools'
+          ) | Where-Object { Test-Path $_ }
+          foreach ($need in @('dist/lepao.exe', 'dist/analysis', 'dist/platform-tools')) {
+            if (-not (Test-Path $need)) { throw "缺少 $need，产物不完整" }
+          }
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Compress-Archive -Path $items -DestinationPath "release-assets/$zip" -CompressionLevel Optimal
+          # 单独 exe：只想换主程序的人下这个
+          Copy-Item dist/lepao.exe release-assets/lepao.exe
+          $lines = foreach ($f in @("release-assets/$zip", 'release-assets/lepao.exe')) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            "$h  $(Split-Path $f -Leaf)"
+          }
+          Set-Content -Path release-assets/SHA256SUMS.txt -Value $lines -Encoding utf8
+          Get-ChildItem release-assets | Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } } | Format-Table
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: 步道乐跑 Web 控制台 ${{ github.event.inputs.tag || github.ref_name }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: release-assets/*
+          body: |
+            ## 步道乐跑 Web 控制台 · ${{ github.event.inputs.tag || github.ref_name }}
+
+            Windows x64 单文件版：双击即用，目标机器**不需要装 Node**。
+            默认地址 <http://127.0.0.1:8787>，`--port 9000` 换端口，`--host 0.0.0.0` 允许局域网访问。
+
+            | 资产 | 说明 |
+            | --- | --- |
+            | `lepao.exe` | 只想换主程序时下这个 |
+            | `lepao-*-win-x64.zip` | 完整包：exe + `analysis/`（frida 注入脚本）+ `platform-tools/`（adb）+ `README.txt`，解压即用 |
+            | `SHA256SUMS.txt` | 上面两个文件的 SHA256 |
+
+            首次运行会在 exe 同级生成 `data/`（登录态、轨迹），整个文件夹拷走即带走登录。
+            frida 注入还需要本机 Python + `pip install frida`；不用设备时整条链路纯协议运行。
+
+            > 源码可见，**禁止倒卖 / RESALE PROHIBITED**。项目地址：<https://github.com/guiheng123/norunforme>

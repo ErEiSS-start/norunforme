@@ -67,7 +67,7 @@ npm run web                            # 终端 B
 | 字段 | 说明 |
 |---|---|
 | `mobileModel` | 设备型号，与 App 实际发出的 UA 一致。**也参与会话定位**，写错（大小写/下划线/旧机型）同样是 `101` |
-| `mobileDeviceId` | App 真正发出去的设备 UUID。**不在 MMKV 里**，只以裸字符串出现在 `app_webview_*/Default/Local Storage/leveldb/*` 的 hrefstr（`mobileDeviceId=<uuid>`）；4.3.3 起留空会得到上游 `0 系统错误`，`android_id` 不是它 |
+| `mobileDeviceId` | App 生成并随请求上报的设备 UUID。**不在 MMKV 里，也不落盘**：老设备能在 `app_webview_*/Default/Local Storage/leveldb/*`、`cache/webview_*/.../Cache_Data/*` 里读到 `mobileDeviceId=<uuid>`；新装 App / 新虚拟机镜像上这些位置是空的，此时「从本地桥同步」会自动从 App 进程内存里读签名原文拿到真值（只读 + 短暂暂停 App 一两秒），读到一次就记在 `data/device.json`。4.3.3 起留空会得到上游 `0 系统错误`，`android_id` 不是它 |
 | `mobileOsVersion` | 系统版本号，如 `15` |
 
 服务端按 `token + uid + 三项指纹` 定位会话：三项都对 → `1`；设备 ID 或机型不对 → `101`；ID 为空 → key= 通道 `0 系统错误`；被别处登录 → `102`。
@@ -78,14 +78,25 @@ npm run web                            # 终端 B
 
 | 方式 | 命令 / 说明 |
 |---|---|
+| 一键采集（最快） | `node scripts/grab.mjs`：一次 `adb exec-out tar` 快照（`files/mmkv` + `files` + `databases` + WebView 存储，约 300ms / 6MB）取 token、uid、三项指纹，校验通过即写 `data/session.json`；`--dry` 只读、`--json` 出结构化结果。`mobileDeviceId` 按 5 级兜底找：WebView 存储（`mobileDeviceId=`、URL 编码、JSON、leveldb 裸 key/value 都认）→ `data/device.json` 记住的值 → App 数据里扫到的 UUID 候选 → **App 进程内存里读签名原文**（`scripts/lib/mem-scan.mjs`：`/proc/<pid>/mem` 只读 + 触发一次请求后 `kill -STOP` 定格再扫，命中立刻 `kill -CONT`，无需 frida/装任何东西）→ `--device-id` 手工指定；每颗候选都先过明文通道再用 key= 通道（`Run2/beforeRunV260`）确认，命中即写回 `data/device.json`。`--no-mem` 可关掉内存读取 |
+| frida 取真值（备选） | `node scripts/capture-fingerprint.mjs`：hook `java.security.MessageDigest.update` 抓签名原文。需要设备上有 `frida-server` + 本机 `pip install frida`，普通用户用不到，只在内存读取被加固拦住时才需要 |
 | 设备采集 | `node scripts/login-sync.mjs --probe` 先看设备通不通；`node scripts/login-sync.mjs` 采集并写 `creds.json` / `data/session.json`，加 `--verify` 才真的发一次请求校验。App 里用微信/QQ 登录过一次即可，需要 root |
-| 直读 MMKV | `node scripts/sync-device.mjs`（`--dry` 只读）：取 token + 机型，**第 1 候选是 WebView hrefstr 里的真实设备 UUID**，逐个探测，命中才写盘（合并写，不会丢 `lp54`） |
+| 直读 MMKV | `node scripts/sync-device.mjs`（`--dry` 只读）：`grab.mjs` 的薄壳，等价于一键采集 |
 | 抓包导入 | `node scripts/import-har.mjs <文件>.har --save`：一次导入 token 与三项指纹（`lp54` 取自与 token 同一条请求） |
 | 抓包落盘 | `node scripts/compare-request.mjs --file captured.txt --save`：写 `creds.json` 与根目录 `session.json`（给 CLI 用；网页端读的是 `data/session.json`） |
-| 网页同步 | 登录页连上 adb 设备后点同步 → `GET /api/session/sync`；`?live=1`（或 POST）会真的发一次校验 |
+| 网页同步 | 登录页连上 adb 设备后点「从本地桥同步」 → `GET /api/session/sync?live=1`，后端直接跑快照采集（不再 grep 私有目录） |
 | 手工 | 登录页直接粘贴（4.3.3 下留空会被拒，提示里给出取法） |
 
 会话是单点的：手机 App 重新登录或刷新 token 后，旧 token 立刻失效（`102`），重新同步一次即可。设置页的「清除本机会话」会调 `DELETE /api/session`（服务端会话 + 设备侧运行残留），并清空浏览器里 `lepao.*` 的存储。
+
+`102` 只代表“这次发出去的 token 是旧的一代”，和 root/密码无关，按这个顺序排查：
+
+1. `adb shell su -c id` 必须是 `uid=0`；Magisk/KernelSU 默认不给 adb shell，没授权时只读得到 logcat 旧 token（现在会直接报 `NO_ROOT`，不再静默降级，确实要用 logcat 兜底可设 `LP_ALLOW_NO_ROOT=1`）；
+2. 登录发生在应用双开/手机分身时，数据在 `/data/user/999`，脚本只读主空间 `/data/data`；
+3. 同步默认**不再自动续期**（避免和 App 抢 refresh_token）；续期只走设置页「续期会话」→ `POST /api/session/refresh`；
+4. 登录页「只重读（不改动）」→ `GET /api/session/scan` 会列出每颗候选 token 的前 8 位、来源文件、mtime 和 status，能直接看出是“旧 token 挡路”还是“设备上没有活 token”。
+
+打包版首次在**新机器**启动时，会把随包带进来的 `data/session.json` / `data/device.json` 改名成 `*.baked-*` 并忽略（`data/.initialized` 记录主机名）。分发时仍应直接删除 `data/`，不要依赖这个兜底。
 
 ## 跑区与打卡点
 
@@ -170,6 +181,8 @@ npm run web                            # 终端 B
 | `POST /api/session` | 提交 token + 指纹，校验通过后落盘 |
 | `DELETE /api/session` | 清除会话与设备侧运行残留 |
 | `GET /api/session/health` | 会话有效性，归因到版本门禁 / `101` / `102` / 缺指纹 |
+| `GET /api/session/scan` | **只读重读**：逐个试设备上的 token 候选，返回前 8 位 / 来源文件 / mtime / status，不写任何会话 |
+| `POST /api/session/refresh` | **显式续期**：只有主动调用才走 `Login/RefreshToken`（同步流程不再自动刷新） |
 | `GET/POST /api/session/sync` | 从 adb 设备采集会话（`live=1` 或 POST 真校验；`uid`、`serial` 可选） |
 | `GET /api/terms` | 学期列表 |
 | `GET /api/records?term_id=&page=` | 记录分页与汇总 |
@@ -185,13 +198,14 @@ npm run web                            # 终端 B
 | `POST /api/device/probe` | 强制探测一次 frida |
 | `POST /api/device/run` / `GET /api/device/run/:id` / `POST /api/device/run/:id/stop` | 设备侧注入任务 |
 
-常用错误码：`NO_SESSION`、`NO_FINGERPRINT`、`VERSION_TOO_LOW`、`AUTH_FAILED`、`AUTH_KICKED`、`NEED_UID`、`SYNC_FAILED`、`NO_DEVICE`、`NO_PATH`、`NO_ZONE_POINTS`、`BAD_REQUEST`、`ADB_CONNECT_FAILED`、`FRIDA_START_FAILED`、`UPSTREAM`、`NOT_FOUND`、`INTERNAL`。
+常用错误码：`NO_SESSION`、`NO_FINGERPRINT`、`VERSION_TOO_LOW`、`AUTH_FAILED`、`AUTH_KICKED`、`NEED_UID`、`SYNC_FAILED`、`NO_DEVICE`、`NO_ROOT`、`NO_REFRESH_TOKEN`、`REFRESH_FAILED`、`NO_PATH`、`NO_ZONE_POINTS`、`BAD_REQUEST`、`ADB_CONNECT_FAILED`、`FRIDA_START_FAILED`、`UPSTREAM`、`NOT_FOUND`、`INTERNAL`。
 
 ## 环境变量
 
 | 变量 | 作用 |
 |---|---|
-| `LP_PORT` / `LP_HOST` | 监听端口与地址，等价于 `--port` / `--host` |
+| `LP_PORT` / `LP_HOST` | 监听端口与地址，等价于 `--port` / `--host`；**不是上游地址** |
+| `LP_API_BASE` | 上游 API 地址（默认 `https://api2.lptiyu.com`，兼容旧名 `LP_UPSTREAM`；一般不需要改） |
 | `LP_ROOT` | 运行时数据根目录（默认仓库根；exe 模式默认 exe 同级） |
 | `LP_CORS` | 允许的跨域来源，逗号分隔，默认关闭 |
 | `LP_VERSION_NAME` / `LP_VERSION` | 覆盖请求里的 `version_name`（默认 `4.3.3`）/ `version`（默认 `233`） |
@@ -199,6 +213,7 @@ npm run web                            # 终端 B
 | `LP_ADB_DEVICE` | 默认设备 serial（也可在登录页选） |
 | `LP_PYTHON` | `python.exe` 路径，frida 注入才需要 |
 | `LP_BRIDGE_PORT` | 设备页探活授权桥的端口，默认 `8790` |
+| `LP_ALLOW_NO_ROOT` | 设为 `1` 时允许无 root 继续用外部存储/logcat 兜底采集（token 可能过期，通常报 `102`）；默认关闭并直接报 `NO_ROOT` |
 | `LP_API_TARGET` / `LP_DEV_HOST` / `LP_DEV_PORT` | 开发模式下 Vite 代理目标与端口 |
 
 ## npm 脚本
@@ -209,6 +224,7 @@ npm run web                            # 终端 B
 | `npm run api:lan` | 监听 `0.0.0.0`，局域网可访问 |
 | `npm run web` / `npm run build` | 前端开发服务器 / 构建 |
 | `npm run build:exe` / `npm run build:exe:fast` | 构建前端并打包单文件 exe / 跳过前端只重打包 |
+| `npm run check:version` | 核对各处版本号是否一致（带参数则与 tag 比对） |
 | `npm run sync` / `npm run bridge` | 设备登录态采集 / 起本地授权桥（8790） |
 | `npm run check:adb` | adb 环境自检 |
 | `npm run check:mojibake` | 全仓编码巡检（需要 python） |
@@ -243,7 +259,8 @@ web/
   src/lib/notice.canonical.json   使用须知的唯一文本源
 scripts/
   login-sync.mjs         设备登录态采集 / 校验 / 授权桥
-  sync-device.mjs        直读 MMKV 取 token 与设备 UUID
+  grab.mjs               一键采集：tar 快照取 token + 三项指纹（约 300ms）
+  sync-device.mjs        grab.mjs 的薄壳（兼容旧命令）
   import-har.mjs         HAR 导入 token + 三项指纹
   compare-request.mjs    抓包落盘比对
   adb-doctor.mjs         adb 环境与指纹自检
@@ -258,6 +275,7 @@ scripts/
 tools/
   capture-stop.mjs       从抓包流水里解出 stopRunV278 明文参数
   preflight.mjs          构建前自检
+  check-version.mjs      版本号一致性自检
   attest.mjs             封存记录：embed / verify / scan / stamp
   notice.mjs             使用须知封存与漂移比对
 build/make-exe.mjs       Node SEA 单文件打包

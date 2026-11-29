@@ -36,8 +36,10 @@ const server = http.createServer((req, res) => {
     const { channel, id } = deviceIdOf(body)
     seen.push(id)
     let out
-    if (channel === 'plain') out = { status: 1, info: '', dec: { name: 't' } }
+    if (channel === 'plain') out = state.mode === 'plain102' ? { status: 102, info: '该账号已在其他手机登录，您已被下线！' } : { status: 1, info: '', dec: { name: 't' } }
+    else if (state.mode === 'kicked-all') out = { status: 102, info: '该账号已在其他手机登录，您已被下线！' }
     else if (id === GOOD) out = { status: 1, info: '' }
+    else if (state.mode === 'kicked-one' && id === OTHER) out = { status: 102, info: '该账号已在其他手机登录，您已被下线！' }
     else if (id === '' || id === ZERO) out = state.mode === 'legacy' ? { status: 1, info: '' } : { status: 0, info: '系统错误' }
     else out = { status: 101, info: '登录信息失效，请重新登录' }
     res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -56,7 +58,7 @@ const freshRoot = () => {
   return d
 }
 freshRoot()
-process.env.LP_HOST = `http://127.0.0.1:${port}`
+process.env.LP_API_BASE = `http://127.0.0.1:${port}`
 process.env.LP_ADB_DEVICE = 'verify-fingerprint-no-device'
 process.env.LP_ADB = 'verify-fingerprint-no-adb'
 
@@ -141,6 +143,24 @@ state.mode = 'legacy'
 const v3 = await verifySession({ ...session, version_name: '4.2.8' }, { retryFingerprint: false, keyedOracle: true })
 check('4.2.x：空串 key= 通道能过 → 正常通过（不误伤）', v3.ok === true && v3.keyVerified === true, JSON.stringify({ ok: v3.ok, keyVerified: v3.keyVerified, status: v3.status }))
 check('4.2.x：显式声明 4.2.8 时 keyed() 不拦空串', Number((await new LepaoClient({ ...session, version_name: '4.2.8' }).keyed('Run2/beforeRunV260')).status) === 1, '')
+state.mode = 'strict'
+
+freshRoot()
+state.mode = 'kicked-one'
+const vk = await verifySession({ ...session, mobileDeviceId: OTHER }, { deviceIds: [GOOD], keyedOracle: true })
+check('keyed 先回 102 不早停，继续试到可用指纹', vk.ok === true && vk.retried === true, JSON.stringify({ ok: vk.ok, status: vk.status, via: vk.via }))
+state.mode = 'strict'
+
+freshRoot()
+state.mode = 'kicked-all'
+const va = await verifySession({ ...session, mobileDeviceId: GOOD }, { keyedOracle: true })
+check('key= 全 102 时仍判 102（不被空指纹变体改写成 -4）', va.ok === false && va.status === 102, JSON.stringify({ ok: va.ok, status: va.status, info: va.info }))
+state.mode = 'strict'
+
+freshRoot()
+state.mode = 'plain102'
+const vd = await verifySession({ ...session, mobileDeviceId: GOOD }, { retryFingerprint: false })
+check('明文 102 标记 tokenDead，不被改写成 -4', vd.ok === false && vd.status === 102 && vd.tokenDead === true, JSON.stringify({ ok: vd.ok, status: vd.status, tokenDead: vd.tokenDead }))
 state.mode = 'strict'
 
 server.close()

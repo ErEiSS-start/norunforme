@@ -1,6 +1,7 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import { dataRoot } from './paths.mjs'
+import { dataRoot, IS_SEA } from './paths.mjs'
 
 const DATA_DIR = path.join(dataRoot(), 'data')
 const FILE = path.join(DATA_DIR, 'session.json')
@@ -60,6 +61,39 @@ export function load () {
   cache = { ...EMPTY, ...clean }
   cacheStamp = stamp
   return cache
+}
+
+export function sanitizeFirstRun ({ force = false } = {}) {
+  if (!IS_SEA && !force) return null
+  const dir = path.join(dataRoot(), 'data')
+  const marker = path.join(dir, '.initialized')
+  let initializedHere = false
+  try {
+    if (fs.existsSync(marker)) {
+      const prev = JSON.parse(fs.readFileSync(marker, 'utf8'))
+      initializedHere = prev?.host === os.hostname()
+    }
+    if (initializedHere) return null
+    fs.mkdirSync(dir, { recursive: true })
+    const moved = []
+    for (const name of ['session.json', 'device.json']) {
+      const p = path.join(dir, name)
+      if (!fs.existsSync(p)) continue
+      const bak = `${p}.baked-${Date.now()}`
+      try {
+        fs.renameSync(p, bak)
+        moved.push(path.basename(bak))
+      } catch {
+      }
+    }
+    fs.writeFileSync(marker, JSON.stringify({ at: new Date().toISOString(), host: os.hostname(), moved }, null, 2))
+    cache = null
+    cacheStamp = ''
+    if (moved.length) console.log(`[session] 首次运行/换机：已隔离随包登录态 ${moved.join('、')}（不会用于登录）`)
+    return moved
+  } catch {
+    return null
+  }
 }
 
 export function save (patch) {

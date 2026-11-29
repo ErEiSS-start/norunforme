@@ -2,7 +2,8 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-const HOST = process.env.LP_HOST || 'https://api2.lptiyu.com'
+
+const HOST = process.env.LP_API_BASE || process.env.LP_UPSTREAM || 'https://api2.lptiyu.com'
 const BASE = HOST + '/v3/api.php/'
 const SALT = 'rDJiNB9j7vD2'
 const REQ_KEY = Buffer.from('goMEzJ1pDpncNHb9')

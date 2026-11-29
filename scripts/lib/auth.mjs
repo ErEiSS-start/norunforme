@@ -4,19 +4,14 @@ import { dataRoot } from '../../server/lib/paths.mjs'
 import { makeClient } from './track-analysis.mjs'
 import { extractFromBuffer, mergeCandidates, buildCombo } from './creds-scan.mjs'
 import { parseMmkv, mmkvLast, valueAsNumber } from './mmkv.mjs'
+import { deviceSnapshot, mmkvFields, webFingerprint, isWebStore } from './snapshot.mjs'
 import {
   PKG,
   listDevices,
   pickDevice,
   hasRoot,
-  listTree,
-  parseLsTree,
   rootCat,
-  catFile,
-  runAsCat,
   dumpLogcat,
-  grepFiles,
-  runAdb,
   resolveAdb,
   shellRoot,
   deviceInfo,
@@ -25,7 +20,6 @@ import {
   currentActivity,
 } from './adb.mjs'
 
-const PRIORITY_DIRS = ['shared_prefs', 'files/mmkv', 'files', 'databases', 'cache', 'app_webview']
 const EXTERNAL_DIRS = [
   `/sdcard/Android/data/${PKG}`,
   '/sdcard/lptiyu',
@@ -170,31 +164,26 @@ export function parseHrefDeviceIds (text) {
   return hits
 }
 
-export async function findHrefDeviceId({ adb, serial, timeout = 25000 } = {}) {
-  const base = `/data/data/${PKG}`
-  const dirs = [
-    `${base}/app_webview*/Default/Local\\ Storage/leveldb/*`,
-    `${base}/app_webview*/Default/Session\\ Storage/*`,
-    `${base}/app_webview*/Default/HTTP\\ Cache/Cache_Data/*`,
-  ].join(' ')
-  const attempts = [
-    `grep -ahoE "mobileDeviceId=${UUID_GREP}" ${dirs} 2>/dev/null | tail -40`,
-    `cat ${dirs} 2>/dev/null | tr -d '\\000' | grep -aoE "mobileDeviceId=${UUID_GREP}" | tail -40`,
-    `cat ${dirs} 2>/dev/null | tr -d '\\000' | grep -oE "mobileDeviceId=${UUID_GREP}" | tail -40`,
-  ]
-  let hits = []
-  for (const inner of attempts) {
-    const r = await shellRoot(inner, { adb, serial, timeout })
-    hits = parseHrefDeviceIds(r.stdout)
-    if (hits.length) break
+export async function findHrefDeviceId({ adb, serial, timeout = 30000 } = {}) {
+  const dev = serial || (await pickDevice({ adb }).catch(() => null))
+  if (!dev) return null
+  const shot = await deviceSnapshot({ adb, serial: dev, timeout })
+  if (!shot.ok) return null
+  const hits = []
+  for (const f of shot.files) {
+    if (!isWebStore(f.name)) continue
+    hits.push(...parseHrefDeviceIds(f.body.toString('latin1')))
   }
-  if (!hits.length) return null
-  const last = hits[hits.length - 1]
+  const web = webFingerprint(shot.files)
+  const pool = web.devs.length ? web.devs : hits
+  if (!pool.length) return null
+  const last = pool[0]
   return {
     value: last,
-    count: hits.filter((x) => x === last).length,
-    distinct: [...new Set(hits)].length,
+    count: hits.filter((x) => x === last).length || 1,
+    distinct: new Set(pool).size,
     source: 'webview-hrefstr',
+    ms: shot.ms,
   }
 }
 
@@ -219,45 +208,17 @@ export async function findAppUuids({ adb, serial, refresh = false } = {}) {
   if (!refresh && cached && (cached.rows.length ? Date.now() - cached.at < 300000 : Date.now() - cached.at < 20000)) {
     return cached.rows
   }
-  const base = `/data/data/${PKG}`
-  const rows = []
-  const collect = (text) => {
-    for (const line of String(text || '').split(/\r?\n/)) {
-      const m = /^\s*(\d+)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*$/i.exec(line)
-      if (!m) continue
-      const v = m[2].toLowerCase()
-      if (v === ZERO_DEVICE_ID) continue
-      if (rows.some((x) => x.value === v)) continue
-      rows.push({ value: v, hits: Number(m[1]) })
-    }
+  const dev = serial || (await pickDevice({ adb }).catch(() => null))
+  if (!dev) return []
+  const shot = await deviceSnapshot({ adb, serial: dev })
+  if (!shot.ok) {
+    uuidScanCache.set(cacheKey, { at: Date.now(), rows: [], href: null })
+    return []
   }
-  const cmd = `grep -rhoaE '${UUID_GREP}' ${base} 2>/dev/null | tr 'A-F' 'a-f' | sort | uniq -c | sort -rn | head -10`
-  const viaRoot = await shellRoot(cmd, { adb, serial, timeout: 120000 })
-  collect(viaRoot.stdout)
-  if (!rows.length) {
-    const ls = [
-      `${base}/app_webview/Local\\ Storage/leveldb/*`,
-      `${base}/app_webview/Default/Local\\ Storage/leveldb/*`,
-      `${base}/app_webview/*/Local\\ Storage/leveldb/*`,
-    ].join(' ')
-    const cmd16 = `cat ${ls} 2>/dev/null | tr -d '\\000' | grep -aoiE '${UUID_GREP}' | tr 'A-F' 'a-f' | sort | uniq -c | sort -rn | head -10`
-    const via16 = await shellRoot(cmd16, { adb, serial, timeout: 90000 })
-    collect(via16.stdout)
-  }
-  if (!rows.length) {
-    const inner = `run-as ${PKG} sh -c "grep -rhoaE '${UUID_GREP}' . 2>/dev/null | tr 'A-F' 'a-f' | sort | uniq -c | sort -rn | head -10"`
-    const viaRunAs = await runAdb(serial ? ['-s', String(serial), 'shell', inner] : ['shell', inner], {
-      adb,
-      encoding: 'utf8',
-      timeout: 60000,
-    })
-    collect(viaRunAs.stdout)
-  }
-  const href = await findHrefDeviceId({ adb, serial }).catch(() => null)
-  if (href) for (const row of rows) row.verified = row.value === href.value
-  const sorted = sortByHits(rows)
-  uuidScanCache.set(cacheKey, { at: Date.now(), rows: sorted, href })
-  return sorted
+  const web = webFingerprint(shot.files)
+  const rows = web.devs.map((value, i) => ({ value, hits: web.devs.length - i, verified: i === 0 }))
+  uuidScanCache.set(cacheKey, { at: Date.now(), rows, href: rows.length ? { value: rows[0].value } : null })
+  return rows
 }
 
 function sortByHits(rows) {
@@ -377,6 +338,7 @@ export async function verifySession(session, { retryFingerprint = true, fingerpr
 
   let last = null
   let plainHit = null
+  let keyed102 = null
   for (const { s, why } of plan.slice(0, 12)) {
     try {
       const r = await makeClient(s)('User/myZone')
@@ -387,9 +349,12 @@ export async function verifySession(session, { retryFingerprint = true, fingerpr
           const k = await tryKeyedFingerprint(s, s.mobileDeviceId)
           if (!k.ok) {
             if (!plainHit) plainHit = { ...s, why }
-            last = { ok: false, status: k.status, info: k.info, session: s }
+            last = { ok: false, status: k.status, info: k.info, data: r.data, session: s }
+            // key= 通道回 102 只说明“这颗 token 在该指纹下已死”，继续试其它指纹/设备 ID，不提前结束
             if (k.status === 102) {
-              return { ok: false, status: 102, info: k.info, data: r.data, session: s }
+              last.keyDead = true
+              keyed102 = last
+              continue
             }
             continue
           }
@@ -401,12 +366,19 @@ export async function verifySession(session, { retryFingerprint = true, fingerpr
         return { ok: false, status: 0, gate: 'version', info: r.info, data: r.data, session: s }
       }
       if (status === 102) {
-        return { ok: false, status, info: r.info ?? '', data: r.data, session: s }
+        // 102 是 token 级别：这颗 token 已被更新的一代取代。换指纹没用，但要让上层继续轮试其它 token 候选。
+        last = { ok: false, status, info: r.info ?? '', data: r.data, session: s, tokenDead: true }
+        break
       }
       last = { ok: false, status, info: r.info ?? '', data: r.data, session: s }
     } catch (e) {
       last = { ok: false, status: -1, info: e.message, session: s }
     }
+  }
+
+  // key= 通道明确回过 102，说明这颗 token 已死；优先于“空指纹变体”的 0/-4 结论
+  if (keyed102) {
+    return { ...keyed102, session: keyed102.session ?? s0 }
   }
 
   if (plainHit) {
@@ -435,6 +407,10 @@ export async function verifySession(session, { retryFingerprint = true, fingerpr
   }
 
   const out = { ...(last || { ok: false, status: -4, session: s0 }) }
+  // key= 通道明确回过 102，说明这颗 token 已死；不要被后续空指纹变体的 0/-4 覆盖
+  if (!out.ok && keyed102 && Number(out.status) !== 102) {
+    return { ...keyed102, session: keyed102.session ?? s0 }
+  }
   if (plan.length > 1) probeMiss.set(probeKey, Date.now())
   if (out.status !== 102) {
     if (absentDeviceId(s0.mobileDeviceId)) {
@@ -524,6 +500,10 @@ export function orderTokens(tokens = []) {
   return [...tokens].sort((a, b) => {
     const byConf = (rank[a.confidence] ?? 9) - (rank[b.confidence] ?? 9)
     if (byConf !== 0) return byConf
+    // 同一置信度先看文件 mtime（新的在前），再看 buffer 偏移；避免旧 token 因为位置靠前而被优先试
+    const at = String(a.mtime ?? '')
+    const bt = String(b.mtime ?? '')
+    if (at !== bt) return bt.localeCompare(at)
     const ao = a.source === 'logcat' ? -1 : Number(a.offset ?? 0)
     const bo = b.source === 'logcat' ? -1 : Number(b.offset ?? 0)
     return bo - ao
@@ -566,54 +546,7 @@ export function collectFromDir(dir) {
   return results
 }
 
-function readMmkvMeta(buf) {
-  try {
-    const { entries } = parseMmkv(buf)
-    if (!entries.length) return null
-    const text = (keys) => {
-      for (const k of keys) {
-        const e = mmkvLast(entries, k)
-        if (e && String(e.str).trim() !== '') return String(e.str).trim()
-      }
-      return undefined
-    }
-    const number = (keys) => {
-      for (const k of keys) {
-        const e = mmkvLast(entries, k)
-        if (!e) continue
-        const n = valueAsNumber(e)
-        if (n !== null && Number.isFinite(n) && n > 0) return n
-      }
-      return undefined
-    }
-    const meta = {
-      uid: number(['user_id', 'uid']),
-      school_id: number(['school_id']),
-      student_num: text(['student_num', 'user_num', 'role_num']),
-      school_name: text(['school_name']),
-      nick_name: text(['user_nickname', 'user_name']),
-      run_zone_id: number(['run_zone_id']),
-      term_id: number(['term_id']),
-    }
-    return Object.fromEntries(Object.entries(meta).filter(([, v]) => v !== undefined && v !== ''))
-  } catch {
-    return null
-  }
-}
-
-function pickTargets(treeText, base) {
-  const files = parseLsTree(treeText, base).filter((f) => {
-    if (f.size === 0 || f.size > MAX_FILE) return false
-    return !SKIP_EXT.test(f.path)
-  })
-  const score = (p) => {
-    const idx = PRIORITY_DIRS.findIndex((d) => p.includes(`/${d}`))
-    return idx < 0 ? PRIORITY_DIRS.length : idx
-  }
-  return files.sort((a, b) => score(a.path) - score(b.path)).slice(0, MAX_FILES)
-}
-
-export async function collectFromDevice({ adb, serial, host } = {}) {
+export async function collectFromDevice({ adb, serial, host, allowNoRoot = process.env.LP_ALLOW_NO_ROOT === '1' } = {}) {
   const out = []
   let meta = {}
   if (host) await connectHost(host, { adb })
@@ -635,104 +568,84 @@ export async function collectFromDevice({ adb, serial, host } = {}) {
   }
 
   const serial2 = dev.serial
-  const base = `/data/data/${PKG}`
   const root = await hasRoot(adb, serial2)
   log(`设备：${serial2}　root：${root ? '有' : '无'}`)
-
   const info = await deviceInfo({ adb, serial: serial2 })
 
-  const appUuids = await findAppUuids({ adb, serial: serial2 }).catch(() => [])
-  if (appUuids.length) {
-    log(`设备 UUID 候选 ${appUuids.length} 个：${appUuids.slice(0, 3).map((u) => u.value).join(' / ')}`)
+  if (!root) {
+    if (!allowNoRoot) {
+      return {
+        ok: false,
+        code: 'NO_ROOT',
+        error: `adb shell 未获得 root（su -c 'id' 没有返回 uid=0），读不到 /data/data/${PKG} 里的最新 token；只用 logcat 兜底会拿到旧 token，校验通常就是 102`,
+        hint: '在 Magisk / KernelSU 里给「Shell」授权（或在手机上允许 su 提示），再重试；确实只想用 logcat 兜底可设 LP_ALLOW_NO_ROOT=1',
+        root: false,
+        privateReadable: false,
+        device: dev,
+        info,
+        results: out,
+        meta,
+      }
+    }
+    const lc = await dumpLogcat({ adb, serial: serial2 })
+    if (lc.ok && lc.stdout.length > 0) out.push(extractFromBuffer(lc.stdout, { source: 'logcat' }))
+    return { ok: true, device: dev, root, privateReadable: false, info, results: out, meta }
+  }
+
+  const shot = await deviceSnapshot({ adb, serial: serial2, timeout: 60000 })
+  if (!shot.ok) {
+    return {
+      ok: false,
+      code: 'NO_ROOT',
+      error: `快照失败：${shot.error}`,
+      hint: '确认 root 授权（su -c id 应返回 uid=0），并确认 App 已登录过一次',
+      root: true,
+      privateReadable: false,
+      device: dev,
+      info,
+      results: out,
+      meta,
+    }
+  }
+  log(`快照 ${shot.files.length} 个文件 ${(shot.bytes / 1024 / 1024).toFixed(1)}MB ${shot.ms}ms`)
+
+  const mk = mmkvFields(shot.files)
+  meta = Object.fromEntries(
+    Object.entries({
+      uid: mk.uid,
+      school_id: mk.school,
+      student_num: mk.student,
+      run_zone_id: mk.zone || undefined,
+      term_id: mk.term || undefined,
+      school_name: mk.schoolName || undefined,
+      nick_name: mk.nick || undefined,
+    }).filter(([, v]) => v !== undefined && v !== '' && v !== 0),
+  )
+
+  for (const f of shot.files) {
+    if (!f.size) continue
+    if (!isWebStore(f.name) && !/mmkv|shared_prefs/i.test(f.name)) continue
+    out.push(extractFromBuffer(f.body, { source: f.name }))
+  }
+
+  const web = webFingerprint(shot.files)
+  if (web.devs.length) {
     out.push({
-      source: '<uuid-scan>',
+      source: '<webview>',
       tokens: [],
       refreshes: [],
       uids: [],
       studentNums: [],
       schoolIds: [],
-      deviceIds: appUuids.map((u) => ({ value: u.value, key: 'uuid-scan', hits: u.hits })),
+      deviceIds: web.devs.map((value, i) => ({ value, key: 'mobileDeviceId', verified: i === 0, hits: web.devs.length - i })),
     })
   }
 
-  if (root) {
-    let targets = []
-    const tree = await listTree(base, { adb, serial: serial2, root: true })
-    if (tree.ok) {
-      const parsed = parseLsTree(tree.text, base)
-      targets = pickTargets(tree.text, base)
-      log(`目录可读：${parsed.length} 个文件，按优先级取 ${targets.length} 个`)
-    } else {
-      log(`目录不可读：${tree.error}`)
-    }
-
-    const hit = new Set()
-    for (const pat of ['[0-9A-Fa-f]{32}', 'token']) {
-      const g = await grepFiles(base, pat, { adb, serial: serial2, root: true })
-      if (g.ok) for (const f of g.files) hit.add(f)
-    }
-    const gid = await grepFiles(base, '00000000-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', { adb, serial: serial2, root: true })
-    if (gid.ok) for (const f of gid.files) hit.add(f)
-    if (hit.size) {
-      log(`grep 命中 ${hit.size} 个候选文件，优先读`)
-      const mmkv = [...hit].filter((p) => /\/mmkv\//.test(p))
-      targets = [
-        ...mmkv.map((p) => ({ path: p, size: -1, from: 'grep' })),
-        ...[...hit].filter((p) => !mmkv.includes(p)).map((p) => ({ path: p, size: -1, from: 'grep' })),
-        ...targets.filter((t) => !hit.has(t.path)),
-      ].slice(0, MAX_FILES + 30)
-    }
-
-    const realTokens = new Set()
-    for (const t of targets) {
-      const r = await rootCat(t.path, { adb, serial: serial2 })
-      if (!r.ok || r.stdout.length === 0) continue
-      const buf = Buffer.from(r.stdout)
-      const one = extractFromBuffer(buf, { source: t.path })
-      for (const tk of one.tokens ?? []) realTokens.add(tk.value)
-      out.push(one)
-      if (/\/mmkv\//.test(t.path)) {
-        const m = readMmkvMeta(buf)
-        if (m) meta = { ...meta, ...m }
-      }
-    }
-    log(`root 通道读到 ${out.length} 个数据块，其中 32 位 token ${realTokens.size} 个`)
-    if (Object.keys(meta).length) {
-      log(`MMKV 元数据：uid=${meta.uid ?? '-'} school_id=${meta.school_id ?? '-'} student_num=${meta.student_num ?? '-'} zone=${meta.run_zone_id ?? '-'} term=${meta.term_id ?? '-'}`)
-    }
-
-    if (realTokens.size > 0) return { ok: true, device: dev, root, info, results: out, meta }
-  } else {
-    const probe = await runAsCat(`shared_prefs`, { adb, serial: serial2 })
-    if (probe.ok && !/not debuggable|Permission denied/i.test(String(probe.stderr))) {
-      log('run-as 可用，按 debuggable 包采集')
-      const tree = await listTree(base, { adb, serial: serial2, root: false })
-      if (tree.ok) {
-        for (const t of pickTargets(tree.text, base).slice(0, 20)) {
-          const r = await runAsCat(t.path, { adb, serial: serial2 })
-          if (r.ok && r.stdout.length) out.push(extractFromBuffer(r.stdout, { source: t.path }))
-        }
-      }
-    }
+  log(`数据块 ${out.length} 个，token ${mk.tokens.length} 个，deviceId ${web.devs.length} 个`)
+  if (Object.keys(meta).length) {
+    log(`MMKV 元数据：uid=${meta.uid ?? '-'} school_id=${meta.school_id ?? '-'} student_num=${meta.student_num ?? '-'} zone=${meta.run_zone_id ?? '-'} term=${meta.term_id ?? '-'}`)
   }
-
-  for (const ext of EXTERNAL_DIRS) {
-    const tree = await listTree(ext, { adb, serial: serial2, root: false })
-    if (!tree.ok) continue
-    const targets = pickTargets(tree.text, ext).slice(0, 15)
-    if (targets.length) log(`外部存储 ${ext}：${targets.length} 个文件`)
-    for (const t of targets) {
-      const r = await catFile(t.path, { adb, serial: serial2 })
-      if (r.ok && r.stdout.length) out.push(extractFromBuffer(r.stdout, { source: t.path }))
-    }
-  }
-
-  const lc = await dumpLogcat({ adb, serial: serial2 })
-  if (lc.ok && lc.stdout.length > 0) {
-    out.push(extractFromBuffer(lc.stdout, { source: 'logcat' }))
-  }
-
-  return { ok: true, device: dev, root, info, results: out, meta }
+  return { ok: true, device: dev, root, privateReadable: true, info, results: out, meta, tokens: mk.tokens, deviceIds: web.devs }
 }
 
 export function adbErrorHint(err) {
@@ -777,38 +690,30 @@ export async function probeDevice({ adb, serial, host } = {}) {
   const info = await deviceInfo({ adb, serial: dev.serial })
   say(`机型：${info.mobileModel} / Android ${info.mobileOsVersion} / android_id=${info.androidId || '-'}`)
 
-  const base = `/data/data/${PKG}`
-  const tree = await listTree(base, { adb, serial: dev.serial, root })
-  if (!tree.ok) {
-    say(`私有目录不可读：${tree.error}`)
-  } else {
-    const files = parseLsTree(tree.text, base)
-    say(`私有目录文件 ${files.length} 个`)
-    const interesting = files.filter((f) => /shared_prefs|mmkv|\.xml$|\.json$/i.test(f.path))
-    for (const f of interesting.slice(0, 20)) say(`  ${f.path}  ${f.size}B`)
-    if (interesting.length === 0) say('  没有 shared_prefs / mmkv / xml / json，可能全在加密库里')
-  }
-
-  for (const ext of EXTERNAL_DIRS) {
-    const t = await listTree(ext, { adb, serial: dev.serial, root: false })
-    if (t.ok) {
-      const files = parseLsTree(t.text, ext).slice(0, 5)
-      say(`外部存储 ${ext}：${files.length} 个文件${files.length ? '（' + files[0].path + '）' : ''}`)
+  if (!root) {
+    const lc = await dumpLogcat({ adb, serial: dev.serial, lines: 2000 })
+    if (lc.ok) {
+      const r = extractFromBuffer(lc.stdout, { source: 'logcat' })
+      say(`logcat 候选 token ${r.tokens.length} 个`)
     }
+    say('没有 root：读不到 /data/data，看不到 MMKV 与 WebView 存储；在 KernelSU/Magisk 里给「Shell」授权后重试')
+    return { ok: false, error: '没有 root', root, info, device: dev.serial, lines }
   }
 
-  for (const sub of ['files/mmkv', 'shared_prefs', 'databases']) {
-    const dir = `${base}/${sub}`
-    const r = await shellRoot(`ls -la ${dir}`, { adb, serial: dev.serial, timeout: 15000 })
-    if (!r.ok) continue
-    const rows = String(r.stdout)
-      .split(/\r?\n/)
-      .filter((l) => l.startsWith('-'))
-      .slice(0, 8)
-    if (!rows.length) continue
-    say(`\n${sub}/ 最近的文件（看时间，判断登录后有没有写盘）：`)
-    for (const row of rows) say('  ' + row.replace(/\s+/g, ' '))
+  const shot = await deviceSnapshot({ adb, serial: dev.serial, timeout: 60000 })
+  if (!shot.ok) {
+    say(`快照失败：${shot.error}`)
+    return { ok: false, error: shot.error, root, info, device: dev.serial, lines }
   }
+  say(`快照 ${shot.files.length} 个文件 ${(shot.bytes / 1024 / 1024).toFixed(1)}MB ${shot.ms}ms`)
+
+  const mk = mmkvFields(shot.files)
+  const web = webFingerprint(shot.files)
+  if (mk.tokens.length) say(`MMKV token ${mk.tokens.length} 颗（最新 ${mk.tokens[0].slice(0, 8)}…）`)
+  else say('MMKV 里没有 access_token：先在手机上登录一次 App')
+  say(`设备 UUID ${web.devs.length} 个：${web.devs.join(' ') || '（WebView 存储里没有：跑 scripts/capture-fingerprint.mjs 从 App 请求里取）'}`)
+  if (mk.uid) say(`uid ${mk.uid}  school ${mk.school}  学号 ${mk.student}  zone ${mk.zone}  term ${mk.term}`)
+  for (const f of shot.files.filter((x) => /mmkv\//.test(x.name)).slice(0, 8)) say(`  ${f.name}  ${f.size}B`)
 
   const app = await currentActivity({ adb, serial: dev.serial })
   say(`前台 Activity：${app || '未检测到'}`)
@@ -819,7 +724,7 @@ export async function probeDevice({ adb, serial, host } = {}) {
     say(`logcat 候选 token ${r.tokens.length} 个`)
   }
 
-  return { ok: root || tree.ok, root, info, device: dev.serial, lines }
+  return { ok: true, root, info, device: dev.serial, lines }
 }
 
 export async function bringAppToFront({ adb, serial } = {}) {
@@ -827,41 +732,6 @@ export async function bringAppToFront({ adb, serial } = {}) {
   if (!s) return { ok: false, error: '没有已连接设备' }
   const r = await launchApp({ adb, serial: s })
   return { ok: r.ok, serial: s, info: String(r.stdout || r.stderr).slice(0, 200) }
-}
-
-export async function scanAllHex({ adb, serial } = {}) {
-  const s = (await pickDevice({ adb, serial })) || serial
-  const base = `/data/data/${PKG}`
-  const r = await shellRoot(`grep -rHoE '[0-9A-Fa-f]{32}' ${base} 2>/dev/null`, {
-    adb,
-    serial: s,
-    timeout: 120000,
-  })
-  if (!r.ok) return { ok: false, error: r.error ?? r.stderr, groups: [] }
-
-  const map = new Map()
-  for (const line of String(r.stdout).split(/\r?\n/)) {
-    const i = line.lastIndexOf(':')
-    if (i <= 0) continue
-    const path = line.slice(0, i).trim()
-    const val = line.slice(i + 1).trim()
-    if (!/^[0-9A-Fa-f]{32}$/.test(val)) continue
-    if (!map.has(val)) map.set(val, { value: val, files: new Set(), count: 0 })
-    const g = map.get(val)
-    g.files.add(path)
-    g.count++
-  }
-
-  const groups = [...map.values()]
-    .map((g) => ({
-      value: g.value,
-      upper: !/[a-f]/.test(g.value),
-      count: g.count,
-      files: [...g.files],
-    }))
-    .sort((a, b) => Number(b.upper) - Number(a.upper) || b.count - a.count)
-
-  return { ok: true, groups }
 }
 
 export async function readDeviceMeta({ adb, serial } = {}) {
@@ -914,9 +784,12 @@ export async function loginFromDevice(opts = {}) {
   }
 
   let results = []
+  let freshTokens = []
   let device = null
   let info = null
   let meta = {}
+  let root = null
+  let privateReadable = null
 
   if (opts.candidates) {
     results = [opts.candidates]
@@ -925,16 +798,25 @@ export async function loginFromDevice(opts = {}) {
     results = collectFromDir(opts.dir)
   } else {
     const r = await collectFromDevice(opts)
-    if (!r.ok) return { ok: false, error: r.error, trace, devices: r.devices }
+    if (!r.ok) {
+      return { ok: false, code: r.code ?? null, error: r.error, hint: r.hint ?? '', root: r.root ?? null, trace, devices: r.devices }
+    }
     device = r.device
     info = r.info
     meta = r.meta ?? {}
-    trace.push(`设备 ${r.device.serial}（root=${r.root}），命中 ${r.results.length} 个可读数据块`)
+    root = r.root ?? null
+    privateReadable = r.privateReadable ?? null
+    freshTokens = (r.tokens || []).map((value) => ({ value, source: 'files/mmkv/setting', confidence: 'key', key: 'access_token' }))
+    trace.push(`设备 ${r.device.serial}（root=${r.root}，私有目录可读=${r.privateReadable ? '是' : '否'}），命中 ${r.results.length} 个可读数据块`)
     results = r.results
   }
 
   const cands = mergeCandidates(results)
-  const candsOrdered = { ...cands, tokens: orderTokens(cands.tokens) }
+  const ordered = orderTokens(cands.tokens)
+  const mergedTokens = freshTokens.length
+    ? [...freshTokens, ...ordered.filter((t) => !freshTokens.some((f) => f.value === t.value))]
+    : ordered
+  const candsOrdered = { ...cands, tokens: mergedTokens }
   trace.push(`候选 token ${cands.tokens.length} 个、refresh_token ${cands.refreshes.length} 个`)
   trace.push(`uid：${userUid}（手动指定）`)
 
@@ -947,6 +829,17 @@ export async function loginFromDevice(opts = {}) {
       cands,
     }
   }
+
+  // token 指纹：只回前 8 位 + 来源文件 + 文件 mtime，方便用户核对“这次发出去的是不是最新那颗”
+  const tokenInfoOf = (value, c = {}) => (value
+    ? {
+        prefix: `${String(value).slice(0, 8)}…${String(value).slice(-4)}`,
+        source: c.source ?? '',
+        mtime: c.mtime ?? '',
+        confidence: c.confidence ?? '',
+        key: c.key ?? null,
+      }
+    : null)
 
   const schoolId = Number(opts.school_id) || meta.school_id || cands.schoolIds.find((s) => s.value !== 0)?.value || 0
   const studentNum = opts.student_num ? String(opts.student_num) : (meta.student_num ?? cands.studentNums[0]?.value ?? '')
@@ -994,7 +887,8 @@ export async function loginFromDevice(opts = {}) {
     ...(meta.nick_name ? { nick_name: meta.nick_name } : {}),
   }
 
-  trace.push(`取用：token=${combo.token}（${combo.confidence}${combo.key ? '/' + combo.key : ''}）`)
+  const ti = tokenInfoOf(combo.token, combo)
+  trace.push(`取用：token=${String(combo.token).slice(0, 8)}…（${combo.confidence}${combo.key ? '/' + combo.key : ''}｜${combo.source ?? '-'}${combo.mtime ? ` @ ${combo.mtime}` : ''}）`)
   trace.push(
     `设备指纹：${session.mobileModel || '（缺 mobileModel）'} / ${session.mobileDeviceId ? session.mobileDeviceId : "''（空串，老版本 App 的形态；4.3.3 起应为设备 UUID）"} / ${session.mobileOsVersion || '（缺 mobileOsVersion）'}`,
   )
@@ -1002,7 +896,7 @@ export async function loginFromDevice(opts = {}) {
 
   if (!opts.verify) {
     trace.push('未校验（默认只读设备，不发请求）')
-    return { ok: true, session, verified: false, trace, cands, combo, device }
+    return { ok: true, session, verified: false, trace, cands, combo, device, root, privateReadable, tokenInfo: ti }
   }
 
   const altFps = [
@@ -1049,6 +943,9 @@ export async function loginFromDevice(opts = {}) {
       cands,
       combo,
       device,
+      root,
+      privateReadable,
+      tokenInfo: ti,
     }
   }
 
@@ -1056,11 +953,15 @@ export async function loginFromDevice(opts = {}) {
     if (idCandidates.length > 1) {
       trace.push(`已轮试 ${idCandidates.length} 个 mobileDeviceId 候选（含扫到的 UUID 与本机记住的值）都没通过，需要在登录页填 App 真实发出去的那个设备 UUID`)
     }
-    return { ok: false, verified: false, status: v.status, needFingerprint: true, missing: v.missing, info: v.info, session: { ...session, mobileDeviceId: v.session?.mobileDeviceId ?? session.mobileDeviceId }, trace, cands, combo, device }
+    return { ok: false, verified: false, status: v.status, needFingerprint: true, missing: v.missing, info: v.info, session: { ...session, mobileDeviceId: v.session?.mobileDeviceId ?? session.mobileDeviceId }, trace, cands, combo, device, root, privateReadable, tokenInfo: ti }
+  }
+
+  if ((v.status === 102 || v.status === 101) && v.tokenDead && !opts.refresh) {
+    trace.push('当前 token 已失效（102），未自动续期：RefreshToken 已改为显式操作，避免和手机 App 抢 refresh_token')
   }
 
   let refreshedToken = ''
-  if ((v.status === 102 || v.status === 101) && opts.refresh !== false && cands.refreshes?.length) {
+  if ((v.status === 102 || v.status === 101) && opts.refresh === true && cands.refreshes?.length) {
     const combos = []
     for (const rf of cands.refreshes) {
       const at = cands.tokens.find((t) => t.refresh_of === rf.value || String(t.value).toUpperCase() === String(session.token).toUpperCase())
@@ -1083,7 +984,7 @@ export async function loginFromDevice(opts = {}) {
       trace.push(`  续期成功 ${String(c.refresh).slice(0, 8)}… → token=${String(rf.token).slice(0, 8)}… 校验 ${v2.status}`)
       if (v2.ok) {
         const full = await hydrate(s2, meta)
-        return { ok: true, session: full, verified: true, trace, cands, combo: { ...combo, token: rf.token }, device, refreshed: true }
+        return { ok: true, session: full, verified: true, trace, cands, combo: { ...combo, token: rf.token }, device, root, privateReadable, refreshed: true, tokenInfo: tokenInfoOf(rf.token, { source: 'Login/RefreshToken', confidence: 'refresh' }) }
       }
     }
   }
@@ -1104,7 +1005,7 @@ export async function loginFromDevice(opts = {}) {
       const s2 = { ...session, token: t.value, mobileDeviceId: v.session?.mobileDeviceId ?? session.mobileDeviceId }
       const v2 = await verifySession(s2, { retryFingerprint: false })
       const mark = v2.ok ? '✓' : '✗'
-      trace.push(`  ${mark} ${t.value.slice(0, 8)}…（${t.confidence}${t.key ? '/' + t.key : ''}）：${v2.status} ${String(v2.info ?? '').slice(0, 18)}`)
+      trace.push(`  ${mark} ${t.value.slice(0, 8)}…（${t.confidence}${t.key ? '/' + t.key : ''}｜${t.source}${t.mtime ? ` @ ${t.mtime}` : ''}）：${v2.status} ${String(v2.info ?? '').slice(0, 18)}`)
       if (v2.ok) {
         const full = await hydrate(s2, meta)
         return {
@@ -1113,12 +1014,121 @@ export async function loginFromDevice(opts = {}) {
           verified: true,
           trace,
           cands,
-          combo: { ...combo, token: t.value, key: t.key ?? null, confidence: t.confidence },
+          combo: { ...combo, token: t.value, key: t.key ?? null, confidence: t.confidence, source: t.source, mtime: t.mtime },
           device,
+          root,
+          privateReadable,
+          tokenInfo: tokenInfoOf(t.value, t),
         }
       }
     }
     trace.push('全部候选都不可用 —— 手机上那颗有效 token 还没落盘，或已被彻底替换，需要在手机上重新登录一次')
   }
-  return { ok: false, verified: true, status: v.status, info: v.info, session, trace, cands, combo, device }
+  return { ok: false, verified: true, status: v.status, info: v.info, session, trace, cands, combo, device, root, privateReadable, tokenInfo: ti, tokenDead: !!v.tokenDead }
+}
+
+/**
+ * 只读扫描：把设备上的 token 候选逐个拿去 User/myZone 试一次，返回每颗的 status / 来源 / mtime。
+ * 不写 session.json、不写 device.json、不调用 RefreshToken —— 用于“只重读、不改动”的排查按钮。
+ */
+export async function scanDeviceTokens({ adb, serial, uid = 0, fingerprint = {}, maxTokens = 12 } = {}) {
+  const trace = []
+  const r = await collectFromDevice({ adb, serial })
+  if (!r.ok) {
+    return { ok: false, code: r.code ?? null, error: r.error, hint: r.hint ?? '', root: r.root ?? null, trace, candidates: [] }
+  }
+  const { LepaoClient } = await import('../../server/lib/lp-client.mjs')
+  const cands = mergeCandidates(r.results)
+  const fresh = (r.tokens || []).map((value) => ({ value, source: 'files/mmkv/setting', confidence: 'key', key: 'access_token' }))
+  const seenTok = new Set()
+  const ordered = []
+  for (const t of [...fresh, ...orderTokens(cands.tokens)]) {
+    const k = String(t?.value ?? '').toUpperCase()
+    if (!k || seenTok.has(k)) continue
+    seenTok.add(k)
+    ordered.push(t)
+    if (ordered.length >= Math.max(1, Number(maxTokens) || 12)) break
+  }
+  const remembered = readRememberedFingerprint()
+  const info = r.info ?? {}
+  const useUid = Number(uid) || Number(r.meta?.uid) || Number(cands.uids.find((u) => Number(u.value) > 0)?.value) || 0
+  const webDev = String((r.deviceIds || [])[0] ?? (cands.deviceIds || [])[0]?.value ?? '').trim()
+  const pick = (...vs) => {
+    for (const v of vs) if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim()
+    return ''
+  }
+  const fp = {
+    mobileModel: pick(info.mobileModel, fingerprint.mobileModel, remembered.mobileModel),
+    mobileOsVersion: pick(info.mobileOsVersion, fingerprint.mobileOsVersion, remembered.mobileOsVersion),
+    mobileDeviceId: pick(webDev, fingerprint.mobileDeviceId, remembered.mobileDeviceId),
+    buildId: pick(info.buildId, remembered.buildId),
+  }
+  trace.push(`设备 ${r.device?.serial ?? serial ?? '-'}（root=${r.root}）候选 ${cands.tokens.length} 个，取前 ${ordered.length} 个试读`)
+  if (!useUid) {
+    return { ok: false, code: 'NEED_UID', error: '缺少 uid：无法判断 token 属于谁', hint: '在设备上先登录一次 App，或在请求里带 uid', root: r.root ?? null, trace, candidates: [] }
+  }
+  const rows = []
+  for (const t of ordered) {
+    const client = new LepaoClient({
+      token: t.value,
+      uid: useUid,
+      school_id: Number(r.meta?.school_id) || 0,
+      student_num: String(r.meta?.student_num ?? ''),
+      ...fp,
+    })
+    let status = -1
+    let text = ''
+    let decUid = 0
+    try {
+      const res = await client.myZone()
+      status = Number(res.status) || 0
+      text = res.info ?? ''
+      decUid = Number(res.dec?.uid) || 0
+    } catch (e) {
+      text = e.message || String(e)
+    }
+    rows.push({
+      token: t.value,
+      prefix: `${t.value.slice(0, 8)}…${t.value.slice(-4)}`,
+      source: t.source ?? '',
+      mtime: t.mtime ?? '',
+      confidence: t.confidence ?? '',
+      key: t.key ?? null,
+      status,
+      info: text,
+      uid: decUid,
+      alive: status === 1,
+      school_id: Number(r.meta?.school_id) || 0,
+      student_num: String(r.meta?.student_num ?? ''),
+      mobileModel: fp.mobileModel,
+      mobileOsVersion: fp.mobileOsVersion,
+      mobileDeviceId: fp.mobileDeviceId,
+    })
+    trace.push(`  ${status === 1 ? '✓' : '·'} ${t.value.slice(0, 8)}…（${t.confidence}｜${t.source}${t.mtime ? ` @ ${t.mtime}` : ''}）：${status} ${String(text).slice(0, 24)}`)
+  }
+  rows.sort((a, b) => Number(b.alive) - Number(a.alive) || b.status - a.status || String(b.mtime).localeCompare(String(a.mtime)))
+  const alive = rows.find((x) => x.alive) ?? null
+  const all102 = rows.length > 0 && rows.every((x) => x.status === 102)
+  const hint = alive
+    ? '找到可用 token，可直接用它登录（本次扫描没有改动任何会话）'
+    : all102
+      ? '设备当前用户空间里没有活 token：确认登录是不是发生在应用双开/手机分身（脚本只读主空间 /data/data），或账号被其它设备顶号；也可能是 App 还没把新 token 落盘'
+      : '候选都不可用（101/0）：token 与 uid 或设备指纹不匹配，或扫到的只是 md5 之类的噪声'
+  return {
+    ok: true,
+    serial: r.device?.serial ?? serial ?? null,
+    root: r.root ?? null,
+    privateReadable: r.privateReadable ?? null,
+    uid: useUid,
+    school_id: Number(r.meta?.school_id) || 0,
+    student_num: String(r.meta?.student_num ?? ''),
+    mobileModel: fp.mobileModel,
+    mobileOsVersion: fp.mobileOsVersion,
+    mobileDeviceId: fp.mobileDeviceId,
+    total: cands.tokens.length,
+    candidates: rows,
+    recommended: alive ? { token: alive.token, prefix: alive.prefix, source: alive.source, mtime: alive.mtime } : null,
+    hint,
+    trace,
+  }
 }

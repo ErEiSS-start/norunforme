@@ -1,7 +1,9 @@
 import { createServer } from 'node:http'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { loginFromDevice, verifySession, hydrate, probeDevice, scanAllHex, rememberFingerprint } from './lib/auth.mjs'
+import { loginFromDevice, verifySession, hydrate, probeDevice, rememberFingerprint } from './lib/auth.mjs'
+import { deviceSnapshot, scanSnapshot } from './lib/snapshot.mjs'
+import { pickDevice } from './lib/adb.mjs'
 import { createAuthHandler } from './lib/local-server.mjs'
 import { installExitShim } from './lib/exit.mjs'
 
@@ -115,25 +117,36 @@ if (has('serve')) {
   for (const dev of d.devices ?? []) console.log(`· ${dev.serial} (${dev.state})${dev.model ? ' model=' + dev.model : ''}`)
   if (!c.ok) process.exit(2)
 } else if (has('scan')) {
-  console.log('=== 设备全盘扫描（32 位十六进制）===\n')
-  const r = await scanAllHex({ adb: ADB, serial: arg('serial', undefined) })
-  if (!r.ok) {
-    console.error(`✗ ${r.error}`)
+  console.log('=== 设备快照扫描（32 位十六进制 / 设备 UUID）===\n')
+  const serial = arg('serial', undefined) || (await pickDevice({ adb: ADB }))
+  if (!serial) {
+    console.error('✗ 没有已连接设备')
     process.exit(2)
   }
-  if (r.groups.length === 0) {
+  const shot = await deviceSnapshot({ serial })
+  if (!shot.ok) {
+    console.error(`✗ ${shot.error}`)
+    process.exit(2)
+  }
+  const scan = scanSnapshot(shot.files)
+  console.log(`快照 ${shot.files.length} 个文件 ${(shot.bytes / 1024 / 1024).toFixed(1)}MB ${shot.ms}ms\n`)
+  if (scan.tokens.length === 0) {
     console.log('一个都没扫到 —— 说明 token 不是 32 位十六进制，或者被加密存储了。')
-//⁠​‌‌‌​​‌‌‍​‌‌​‌​​‌‍​‌‌​​‌‌‌‍​​‌​‌‌‌‌‍​​‌‌​​​‌‍​‌‌‌‌‌​​‍​​‌‌‌​​‌‍​​‌‌‌​​​‍​​‌‌​‌​‌‍​‌‌​​‌​​‍​​‌‌​‌‌​‍​‌‌​​‌‌​‍​‌‌​​‌​​‍​‌‌​​‌​‌‍​​‌‌​‌​‌‍​​‌‌‌​​‌‍​‌‌​​​‌​‍​​‌‌​‌‌​‍​​‌‌​‌​‌‍​​‌‌‌​​​‍​​‌‌‌​​​‍​​‌‌​​‌‌‍⁣
     process.exit(2)
   }
-  console.log(`共 ${r.groups.length} 个不同的值：\n`)
-  for (const g of r.groups.slice(0, 40)) {
+  console.log(`32 位十六进制共 ${scan.tokens.length} 个不同的值：\n`)
+  for (const g of scan.tokens.slice(0, 40)) {
     console.log(`${g.upper ? '大写' : '小写'} ×${String(g.count).padStart(3)}  ${g.value}`)
     for (const f of g.files.slice(0, 3)) console.log(`            ${f}`)
     if (g.files.length > 3) console.log(`            …另 ${g.files.length - 3} 个文件`)
   }
-  console.log('\n乐跑 token 是 32 位大写十六进制 —— 优先看标「大写」且出现在 mmkv / shared_prefs 下的那些。')
-  console.log('本命令只读设备、不发任何请求。要验一次请用 --verify（只发一次）。')
+  console.log(`\n设备 UUID 共 ${scan.uuids.length} 个：`)
+  for (const g of scan.uuids.slice(0, 10)) {
+    console.log(`  ×${String(g.count).padStart(3)}  ${g.value}  ← ${g.files[0]}${g.files.length > 1 ? ` 等 ${g.files.length} 个文件` : ''}`)
+  }
+  console.log('\n乐跑 token 是 32 位大写十六进制 —— 优先看标「大写」且出现在 mmkv 下的那些；')
+  console.log('设备 UUID 在 WebView 存储（leveldb / Cache_Data）或 data/device.json 里，形如 ffffffff-xxxx-…；新装 App 上两处都空就跑 capture-fingerprint.mjs。')
+  console.log('本命令只读设备、不发任何请求。要一次取齐请用 node scripts/grab.mjs。')
 } else if (has('probe')) {
   console.log('=== 设备诊断 ===\n')
   const r = await probeDevice({ adb: ADB, serial: arg('serial', undefined) })

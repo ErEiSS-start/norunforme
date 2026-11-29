@@ -32,6 +32,55 @@ export interface Profile {
   week_distance: number
 }
 
+export interface MetaInfo {
+  version: string
+  sig?: string
+  dataRoot?: string
+  sessionFile?: string
+  sessionExists?: boolean
+  execPath?: string
+  sea?: boolean
+}
+
+export interface TokenInfo {
+  prefix: string
+  source?: string
+  mtime?: string
+  confidence?: string
+  key?: string | null
+}
+
+export interface TokenCandidate extends TokenInfo {
+  token: string
+  status: number
+  info?: string
+  uid: number
+  alive: boolean
+  school_id?: number
+  student_num?: string
+  mobileModel?: string
+  mobileOsVersion?: string
+  mobileDeviceId?: string
+}
+
+export interface TokenScanResult {
+  ok?: boolean
+  serial?: string | null
+  root?: boolean | null
+  privateReadable?: boolean | null
+  uid: number
+  school_id?: number
+  student_num?: string
+  mobileModel?: string
+  mobileOsVersion?: string
+  mobileDeviceId?: string
+  total: number
+  candidates: TokenCandidate[]
+  recommended?: { token: string; prefix: string; source: string; mtime: string } | null
+  hint?: string
+  trace?: string[]
+}
+
 export interface SessionPayload {
   session: SessionMeta
   profile: Profile
@@ -43,6 +92,10 @@ export interface SessionPayload {
   trace?: string[]
   needFingerprint?: boolean
   missing?: string[]
+  source?: 'cache' | 'device' | 'refresh'
+  stale?: boolean
+  root?: boolean | null
+  tokenInfo?: TokenInfo | null
 }
 
 export interface SessionHealth {

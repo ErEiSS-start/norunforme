@@ -7,6 +7,7 @@ import type {
   FridaDetail,
 //⁠​‌‌‌​​‌‌‍​‌‌​‌​​‌‍​‌‌​​‌‌‌‍​​‌​‌‌‌‌‍​​‌‌​​​‌‍​‌‌‌‌‌​​‍​​‌‌‌​​‌‍​​‌‌‌​​​‍​​‌‌​‌​‌‍​‌‌​​‌​​‍​​‌‌​‌‌​‍​‌‌​​‌‌​‍​‌‌​​‌​​‍​‌‌​​‌​‌‍​​‌‌​‌​‌‍​​‌‌‌​​‌‍​‌‌​​​‌​‍​​‌‌​‌‌​‍​​‌‌​‌​‌‍​​‌‌‌​​​‍​​‌‌‌​​​‍​​‌‌​​‌‌‍⁣
   HealthInfo,
+  MetaInfo,
   PreviewRequest,
   PreviewResponse,
   RecordDetail,
@@ -16,6 +17,7 @@ import type {
   SubmitCreated,
   SubmitStatus,
   Term,
+  TokenScanResult,
   TrackPointDTO,
   TrackCheckpoint,
   ZonePayload,
@@ -73,6 +75,18 @@ export function syncSession(opts: { live?: boolean; uid?: number; serial?: strin
   if (opts.serial) qs.set('serial', opts.serial)
   const q = qs.toString()
   return get<SessionPayload>(`/api/session/sync${q ? `?${q}` : ''}`, { timeout: opts.live ? 90000 : 20000 })
+}
+
+export function scanSessionTokens(opts: { uid?: number; serial?: string } = {}): Promise<ApiResult<TokenScanResult>> {
+  const qs = new URLSearchParams()
+  if (opts.uid) qs.set('uid', String(opts.uid))
+  if (opts.serial) qs.set('serial', opts.serial)
+  const q = qs.toString()
+  return get<TokenScanResult>(`/api/session/scan${q ? `?${q}` : ''}`, { timeout: 90000 })
+}
+
+export function refreshSession(): Promise<ApiResult<SessionPayload>> {
+  return post<SessionPayload>('/api/session/refresh', {}, { timeout: 30000 })
 }
 
 export function fetchTerms(): Promise<ApiResult<Term[]>> {
@@ -156,4 +170,8 @@ export function stopDeviceRun(id: string): Promise<ApiResult<{ ok: boolean }>> {
 
 export function fetchHealth(): Promise<ApiResult<HealthInfo>> {
   return get<HealthInfo>('/api/health', { timeout: 5000 })
+}
+
+export function fetchMeta(): Promise<ApiResult<MetaInfo>> {
+  return get<MetaInfo>('/api/meta', { timeout: 5000 })
 }

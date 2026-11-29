@@ -24,6 +24,7 @@ import type {
   SubmitStatus,
   Term,
   TimeCheck,
+  TokenScanResult,
   TrackBlock,
   TrackCheckpoint,
   TrackPointDTO,
@@ -589,6 +590,71 @@ const routes: Array<{ method: string; pattern: RegExp; handler: Handler }> = [
   },
   {
     method: 'GET',
+    pattern: /^\/api\/session\/sync$/,
+    handler: (ctx) => {
+      const school = schoolOf(ctx)
+      return clone<SessionPayload>({
+        session: sessionOf(school),
+        profile: profileOf(school),
+        alive: true,
+        status: 1,
+        source: 'device',
+        tokenInfo: { prefix: 'DEMO0000…DEMO', source: 'demo', mtime: '', confidence: 'demo' },
+      })
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/api\/session\/scan$/,
+    handler: (ctx) => {
+      const school = schoolOf(ctx)
+      const s = sessionOf(school)
+      return clone<TokenScanResult>({
+        ok: true,
+        serial: 'emulator-5554',
+        root: true,
+        privateReadable: true,
+        uid: s.uid,
+        total: 1,
+        candidates: [
+          {
+            token: s.token,
+            prefix: `${String(s.token).slice(0, 8)}…${String(s.token).slice(-4)}`,
+            source: 'files/mmkv/setting',
+            mtime: '演示数据',
+            confidence: 'key',
+            key: 'access_token',
+            status: 1,
+            info: '',
+            uid: s.uid,
+            alive: true,
+          },
+        ],
+        recommended: {
+          token: s.token,
+          prefix: `${String(s.token).slice(0, 8)}…${String(s.token).slice(-4)}`,
+          source: 'files/mmkv/setting',
+          mtime: '演示数据',
+        },
+        hint: '演示模式：只读扫描不会改动任何会话',
+      })
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/session\/refresh$/,
+    handler: (ctx) => {
+      const school = schoolOf(ctx)
+      return clone<SessionPayload>({
+        session: sessionOf(school),
+        profile: profileOf(school),
+        refreshed: true,
+        source: 'refresh',
+      })
+    },
+  },
+  {
+    method: 'GET',
     pattern: /^\/api\/terms$/,
     handler: () => clone<Term[]>(TERMS),
   },
@@ -769,7 +835,7 @@ const routes: Array<{ method: string; pattern: RegExp; handler: Handler }> = [
   {
     method: 'GET',
     pattern: /^\/api\/health$/,
-    handler: () => ({ ok: true, version: '1.3.0-demo' }) as HealthInfo,
+    handler: () => ({ ok: true, version: '1.4.0-demo' }) as HealthInfo,
   },
 ]
 

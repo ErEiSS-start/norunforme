@@ -116,6 +116,7 @@ function pairsFromSequence(items, source, ctxOf, offsetsAre16) {
 
 export function extractFromBuffer(buf, opts = {}) {
   const source = opts.source ?? '<buffer>'
+  const mtime = opts.mtime ?? ''
 
   const ctxOf = (charOffset, before = 56, after = 72) => {
     if (charOffset == null || charOffset < 0) return ''
@@ -180,7 +181,7 @@ export function extractFromBuffer(buf, opts = {}) {
     const v = value.trim()
     if (!isToken(v)) return
     if (tokens.some((t) => t.value.trim().toUpperCase() === v.toUpperCase())) return
-    tokens.push({ value: v, key: key ?? null, offset, source, confidence, ctx: ctx ?? ctxOfBytes(offset) })
+    tokens.push({ value: v, key: key ?? null, offset, source, mtime, confidence, ctx: ctx ?? ctxOfBytes(offset) })
   }
 
   for (const p of pairs) {
@@ -277,6 +278,7 @@ export function buildCombo(cands, { uid } = {}) {
     uid: u,
     confidence: top.confidence,
     source: top.source,
+    mtime: top.mtime ?? '',
     key: top.key,
   }
 }

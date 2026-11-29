@@ -330,53 +330,6 @@ export function withOutputFailure(r, pattern) {
   return { ...r, ok: false, stdout: Buffer.isBuffer(r.stdout) ? Buffer.alloc(0) : '', error: text.trim() }
 }
 
-export async function listTree(dir, { adb, serial, root = true } = {}) {
-  const r = await shellRoot(`ls -laR ${dir}`, { adb, serial, root, timeout: 25000 })
-  if (!r.ok) return { ok: false, error: r.error ?? r.stderr, text: '' }
-  const text = String(r.stdout)
-  if (/Permission denied|No such file|inaccessible/.test(text) && text.trim().split('\n').length <= 2) {
-    return { ok: false, error: text.trim(), text }
-  }
-  return { ok: true, text }
-}
-
-export function parseLsTree(text, rootDir) {
-  const files = []
-  let cur = rootDir
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue
-    if (line.endsWith(':') && line.includes('/')) {
-      cur = line.slice(0, -1).trim()
-      continue
-    }
-    const parts = line.trim().split(/\s+/)
-    if (parts.length < 8) continue
-    if (parts[0][0] !== '-') continue
-    if (!/^[rwxsStT-]{9}$/.test(parts[0].slice(1))) continue
-    const size = Number(parts[4])
-    if (!Number.isFinite(size) || String(size) !== parts[4]) continue
-    const name = parts.slice(7).join(' ')
-    if (name === '.' || name === '..') continue
-    files.push({ path: `${cur.replace(/\/+$/, '')}/${name}`, size })
-  }
-  return files
-}
-
-export async function grepFiles(dir, pattern, { adb, serial, root = true, timeout = 30000 } = {}) {
-  const inner = `grep -rlE '${pattern}' ${dir} 2>/dev/null`
-  const r = await shellRoot(inner, { adb, serial, root, timeout })
-  if (!r.ok) return { ok: false, error: r.error ?? r.stderr, files: [] }
-  const out = String(r.stdout)
-  if (/grep: .*(invalid option|unknown option|not found)/i.test(out + String(r.stderr ?? ''))) {
-    return { ok: false, error: '设备上的 grep 不支持该参数', files: [] }
-  }
-  const files = out
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => s.startsWith('/'))
-  return { ok: true, files }
-}
-
 export async function launchApp({ adb, serial } = {}) {
   return runAdb(pre(serial, ['shell', `monkey -p ${PKG} -c android.intent.category.LAUNCHER 1`]), {
     adb,

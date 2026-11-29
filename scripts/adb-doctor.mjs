@@ -1,6 +1,6 @@
 import { resolve } from 'node:path'
 import { adbSelfCheck, listDevices, hasRoot, deviceInfo, currentActivity, PKG } from './lib/adb.mjs'
-import { findAppUuids } from './lib/auth.mjs'
+import { findAppUuids, readRememberedFingerprint } from './lib/auth.mjs'
 
 const argv = process.argv.slice(2)
 const arg = (n, d = null) => {
@@ -44,7 +44,9 @@ if (!sc.found || !sc.ok) {
     lines.push(`\n[4] 这台设备`)
     lines.push(`    root：${root ? '有（可直接读 /data/data）' : '无（只能走 logcat / 外部存储）'}`)
     const ids = await findAppUuids({ adb: explicit, serial: dev.serial })
-    lines.push(`    指纹（服务端按它定位会话）：mobileModel=${info.mobileModel || '(缺)'} mobileOsVersion=${info.mobileOsVersion || '(缺)'} mobileDeviceId=${ids[0]?.value || "''（没找到，见下）"}`)
+    const remembered = readRememberedFingerprint()
+    const shown = ids[0]?.value || remembered.mobileDeviceId || "''（没找到，见下）"
+    lines.push(`    指纹（服务端按它定位会话）：mobileModel=${info.mobileModel || '(缺)'} mobileOsVersion=${info.mobileOsVersion || '(缺)'} mobileDeviceId=${shown}${ids.length ? '' : remembered.mobileDeviceId ? '（来自 data/device.json）' : ''}`)
     if (ids.length > 1) lines.push(`    其它 UUID 候选：${ids.slice(1, 4).map((u) => `${u.value}(×${u.hits})`).join('  ')}`)
 //⁠​‌‌‌​​‌‌‍​‌‌​‌​​‌‍​‌‌​​‌‌‌‍​​‌​‌‌‌‌‍​​‌‌​​​‌‍​‌‌‌‌‌​​‍​​‌‌‌​​‌‍​​‌‌‌​​​‍​​‌‌​‌​‌‍​‌‌​​‌​​‍​​‌‌​‌‌​‍​‌‌​​‌‌​‍​‌‌​​‌​​‍​‌‌​​‌​‌‍​​‌‌​‌​‌‍​​‌‌‌​​‌‍​‌‌​​​‌​‍​​‌‌​‌‌​‍​​‌‌​‌​‌‍​​‌‌‌​​​‍​​‌‌‌​​​‍​​‌‌​​‌‌‍⁣
     lines.push(`    android_id（不是 mobileDeviceId，填它必 101）：${info.androidId || '-'}`)
@@ -52,9 +54,10 @@ if (!sc.found || !sc.ok) {
   }
 }
 
-lines.push(`\n提示：mobileDeviceId 必须是 App 实际发出的那个设备 UUID（形如 00000000-xxxx-xxxx-xxxx-xxxxxxxxxxxx），`)
-lines.push(`      它写在 App 数据目录的 WebView Local Storage 里。填 android_id、旧机 UUID 会得到 101，`)
-lines.push(`      留空则服务端回 \`0 系统错误\`（看起来像服务器挂了，其实是这个字段）。`)
-lines.push(`      直接跑 node scripts/sync-device.mjs 会自动取到三项并写进 data/session.json。`)
+lines.push(`\n提示：mobileDeviceId 必须是 App 实际发出的那个设备 UUID（实测形如 ffffffff-xxxx-xxxx-xxxx-xxxxxxxxxxxx，`)
+lines.push(`      不固定是 00000000-；老设备能在 app_webview_*/Default/Local Storage/leveldb/*.log、`)
+lines.push(`      cache/webview_*/.../Cache_Data/* 的 mobileDeviceId= 里读到，新装 App 上往往一处都没有。`)
+lines.push(`      填 android_id、旧机 UUID 会得到 101，留空则服务端回 \`0 系统错误\`（看起来像服务器挂了，其实是这个字段）。`)
+lines.push(`      读不到没关系：node scripts/grab.mjs / 网页「从本地桥同步」会自动从 App 进程内存里读签名原文取真值并记住。`)
 
 console.log(lines.join('\n'))

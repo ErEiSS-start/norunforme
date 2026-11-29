@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { connectDevice, errorHint, errorText, fetchDeviceStatus, fetchSession, login, syncSession } from '../api'
-import type { AdbDevice, AdbProbe, Profile, SessionMeta } from '../api/types'
+import { connectDevice, errorHint, errorText, fetchDeviceStatus, fetchMeta, fetchSession, login, scanSessionTokens, syncSession } from '../api'
+import type { AdbDevice, AdbProbe, MetaInfo, Profile, SessionMeta, TokenCandidate } from '../api/types'
 import { netState } from '../lib/net'
 import {
   DEMO_SCHOOLS,
@@ -44,6 +44,10 @@ const profile = ref<Profile | null>(null)
 const draftSession = ref<SessionMeta | null>(null)
 const submitting = ref(false)
 const syncing = ref(false)
+const scanning = ref(false)
+const scanRows = ref<TokenCandidate[]>([])
+const scanHint = ref('')
+const serverMeta = ref<MetaInfo | null>(null)
 const showAgreement = ref(false)
 
 let debounceTimer: number | undefined
@@ -259,6 +263,9 @@ async function hydrateFromServer(): Promise<void> {
 onMounted(() => {
   void loadDevices()
   void hydrateFromServer()
+  fetchMeta()
+    .then((r) => { serverMeta.value = r.data })
+    .catch(() => { serverMeta.value = null })
 })
 
 onBeforeUnmount(() => window.clearTimeout(debounceTimer))
@@ -316,9 +323,7 @@ async function doSync(): Promise<void> {
   try {
     const serial = selectedSerial.value || undefined
     const uidNum = Number(form.uid) || undefined
-    const quick = await syncSession({ serial, uid: uidNum }).catch(() => null)
-    const result =
-      quick && !quick.offline && quick.data?.alive !== false ? quick : await syncSession({ live: true, serial, uid: uidNum })
+    const result = await syncSession({ live: true, serial, uid: uidNum })
     if (result.offline) {
       state.value = 'fail'
       errMsg.value = '本地桥不可达'
@@ -341,12 +346,16 @@ async function doSync(): Promise<void> {
     const st = Number(result.data.status ?? 0)
     if (alive === false) {
       state.value = 'fail'
+      const ti = result.data.tokenInfo
+      const where = ti?.source ? `本次发出 ${ti.prefix ?? ''}（${ti.source}${ti.mtime ? ` @ ${ti.mtime}` : ''}）` : ''
       errMsg.value = result.data.info || `token 校验未通过（status=${st || '-'}）`
       errHint.value =
         st === 102
-          ? '这颗 token 已被手机上的新登录顶掉：把 App 切到前台重新登录一次，再点「从本地桥同步」'
+          ? result.data.source === 'device'
+            ? `设备侧读到的 token 仍是 102（真顶号/读到了旧 token）。${where}。请确认登录是否发生在应用双开/手机分身（脚本只读主空间），或该账号是否还在别的设备上登录；登录后别让 App 在前台自动刷新，再点「只重读」看每颗候选的 status`
+            : '本地缓存会话已失效（102）：再点一次「从本地桥同步」，服务端会直接从设备快照重读'
           : st === 101
-            ? 'token 对但服务端定位不到这个会话：是设备指纹不对。三项必须与 App 实际发出的完全一致 —— mobileDeviceId 是 App 写在数据目录里的设备 UUID（形如 00000000-xxxx-xxxx-xxxx-xxxxxxxxxxxx），不是 android_id，也不能留空。点「从本地桥同步」会自动取到这三项'
+            ? 'token 对但服务端定位不到这个会话：是设备指纹不对。三项必须与 App 实际发出的完全一致 —— mobileDeviceId 是 App 生成并随请求上报的设备 UUID（老设备能在 app_webview_*/Default/Local Storage/leveldb/*.log、cache/webview_*/.../Cache_Data/* 里读到；新设备上这些缓存往往是空的），不是 MMKV 里的键、也不是 android_id，更不能留空。点「从本地桥同步」会依次读 WebView 存储、data/device.json、App 数据里的 UUID 候选，最后自动从 App 进程内存里读签名原文取真值'
             : st === -4
               ? '设备指纹缺失：mobileModel / mobileOsVersion / mobileDeviceId 三项都必须非空，或点「从本地桥同步」从设备读取'
               : '检查手机是否在线、App 是否已登录（先跑 node scripts/adb-doctor.mjs 看 adb 通不通）'
@@ -369,15 +378,86 @@ async function doSync(): Promise<void> {
         ? '服务端版本门禁未过：设环境变量 LP_VERSION_NAME=4.3.3（可选 LP_VERSION=233）后重启服务，无需重新打包'
         : code === 'NO_DEVICE'
           ? '没有可用的 adb 设备：USB 连接手机并打开 USB 调试，或填 host:5555 点「连接」；不使用设备时请手工填写 token'
+          : code === 'NO_ROOT'
+            ? 'adb shell 没拿到 root：在 Magisk/KernelSU 里给「Shell」授权（或允许手机上的 su 弹窗）后重试。只有 logcat 兜底时读到的多半是旧 token，会稳定报 102'
+          : code === 'GRAB_FAILED'
+            ? `设备快照没取到可用会话：确认手机已 root、App 已登录；设备 UUID 读不到时同步会自动从 App 进程内存里读签名原文取真值（读到一次就记在 data/device.json），拿不到就说明 App 还没发过请求${errorHint(e) ? `；轨迹：${errorHint(e)}` : ''}`
           : code === 'NO_SESSION'
             ? '手机没连上或 App 里没有登录态：先 adb connect host:5555，再把 App 切到前台登录一次'
             : code === 'AUTH_KICKED'
-              ? 'token 被新登录顶号，在手机上重新登录后重试'
+              ? `token 被新登录顶号，在手机上重新登录后重试${errorHint(e) ? `；服务端轨迹：${errorHint(e)}` : ''}`
               : errorHint(e)
     toast(`同步失败：${errorText(e)}`, 'danger')
   } finally {
     syncing.value = false
   }
+}
+
+async function doScan(): Promise<void> {
+  if (scanning.value) return
+  const online = devices.value.filter((d) => d.state === 'device')
+  if (!online.length) {
+    toast('只读重读需要手机在线：插 USB 打开调试，或先 adb connect host:5555', 'danger')
+    return
+  }
+  scanning.value = true
+  scanRows.value = []
+  scanHint.value = ''
+  try {
+    const r = await scanSessionTokens({ serial: selectedSerial.value || undefined, uid: Number(form.uid) || undefined })
+    const rows = r.data.candidates ?? []
+    scanRows.value = rows
+    scanHint.value = r.data.hint ?? ''
+    const alive = rows.find((x) => x.alive) ?? null
+    const chosen = alive ?? rows[0] ?? null
+    applyFields(r.data)
+    if (chosen) applyCandidate(chosen)
+    if (alive) {
+      toast(`已填入可用 token（${alive.prefix}）与设备信息，点「进入控制台」校验`, 'success')
+    } else if (chosen) {
+      toast(`没有通过校验的 token，已填入最新候选（${chosen.prefix}，status ${chosen.status}），见下方说明`, 'warning')
+    } else {
+      toast('没有扫到可用 token，看看每颗的 status 与来源', 'warning')
+    }
+  } catch (e) {
+    const code = (e as { code?: string }).code
+    scanHint.value =
+      code === 'NO_ROOT'
+        ? 'adb shell 没拿到 root：在 Magisk/KernelSU 给「Shell」授权后再试（否则只能扫到 logcat 旧 token）'
+        : errorHint(e) || errorText(e)
+    toast(`只读重读失败：${errorText(e)}`, 'danger')
+  } finally {
+    scanning.value = false
+  }
+}
+
+type FillSource = {
+  uid?: number | string
+  school_id?: number | string
+  student_num?: string
+  mobileModel?: string
+  mobileOsVersion?: string
+  mobileDeviceId?: string
+}
+
+function applyFields(src: FillSource): void {
+  if (src.uid) form.uid = String(src.uid)
+  if (src.school_id !== undefined && src.school_id !== null && src.school_id !== '') form.school_id = String(src.school_id)
+  if (src.student_num) form.student_num = src.student_num
+  if (src.mobileModel) form.mobileModel = src.mobileModel
+  if (src.mobileOsVersion) form.mobileOsVersion = src.mobileOsVersion
+  if (src.mobileDeviceId) form.mobileDeviceId = src.mobileDeviceId
+}
+
+function applyCandidate(row: TokenCandidate): void {
+  if (!row) return
+  form.token = row.token
+  applyFields(row)
+}
+
+function useScanned(row: TokenCandidate): void {
+  applyCandidate(row)
+  toast(`已填入 ${row.prefix} 与设备信息，点「进入控制台」校验`, 'success')
 }
 
 function fillDemo(): void {
@@ -659,6 +739,37 @@ const statusLabel = computed(() => {
         <div class="login__actions">
           <UiButton variant="primary" block :loading="submitting" @click="submit">进入控制台</UiButton>
           <UiButton variant="secondary" block :loading="syncing" @click="doSync">从本地桥同步</UiButton>
+          <UiButton variant="ghost" block :loading="scanning" @click="doScan">只重读</UiButton>
+        </div>
+
+        <p class="login__api">
+          本次请求发往：<span class="u-mono">{{ netState.apiBase || '同源（当前页面）' }}</span>
+          <span v-if="netState.apiBase" class="login__api-warn">不是本机地址时，102 来自那台服务器，和本机 data/ 无关</span>
+        </p>
+        <p v-if="serverMeta" class="login__api" :title="serverMeta.execPath || ''">
+          服务端数据目录：<span class="u-mono">{{ serverMeta.dataRoot || '-' }}</span>
+          · session.json：{{ serverMeta.sessionExists ? '存在' : '不存在' }}
+        </p>
+
+        <div v-if="scanRows.length || scanHint" class="login__scan">
+          <p v-if="scanHint" class="login__scan-hint">{{ scanHint }}</p>
+          <div v-if="scanRows.length" class="login__scan-list">
+            <div
+              v-for="row in scanRows"
+              :key="row.token"
+              class="login__scan-row"
+              :class="{ 'is-alive': row.alive }"
+            >
+              <span class="login__scan-token u-mono">{{ row.prefix }}</span>
+              <UiTag :tone="row.alive ? 'success' : row.status === 102 ? 'warning' : 'danger'">
+                {{ row.alive ? '可用' : `status ${row.status}` }}
+              </UiTag>
+              <span class="login__scan-src" :title="row.source">
+                {{ row.source || '-' }}<template v-if="row.mtime"> @ {{ row.mtime }}</template>
+              </span>
+              <UiButton variant="ghost" size="sm" @click="useScanned(row)">用这颗</UiButton>
+            </div>
+          </div>
         </div>
 
         <div class="login__hintrow">
@@ -1176,6 +1287,67 @@ const statusLabel = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.login__api {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--c-text-3);
+  word-break: break-all;
+}
+
+.login__api-warn {
+  margin-left: 6px;
+  color: var(--c-warning, #b45309);
+}
+
+.login__scan {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r);
+  background: var(--c-surface);
+}
+
+.login__scan-hint {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--c-text-2);
+}
+
+.login__scan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.login__scan-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px dashed var(--c-border);
+}
+
+.login__scan-row:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.login__scan-token {
+  font-size: 12px;
+}
+
+.login__scan-src {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--c-text-3);
 }
 
 .login__hintrow {

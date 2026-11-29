@@ -18,14 +18,15 @@ import { buildRunTrack } from './lib/runtrack.mjs'
 import { createJob, jobs } from './lib/submit.mjs'
 import * as device from './lib/device.mjs'
 import { resolveRunZone, isVersionGate } from './lib/zone.mjs'
-import { loginFromDevice, verifySession, hydrate, deviceIdCandidates, findAppUuids } from '../scripts/lib/auth.mjs'
+import { loginFromDevice, verifySession, hydrate, deviceIdCandidates, findAppUuids, refreshSession } from '../scripts/lib/auth.mjs'
 import { deviceInfo } from '../scripts/lib/adb.mjs'
 
 const ROOT = codeRoot()
 const DIST = path.join(ROOT, 'web', 'dist')
 const DIST_KEY = 'web/dist'
-const VERSION = '1.3.0'
+const VERSION = '1.4.0'
 const ADB_DEVICE = process.env.LP_ADB_DEVICE || ''
+const BAKED_QUARANTINED = store.sanitizeFirstRun()
 
 // ── 运行期标识 ──────────────────────────────────────────────────────
 const SIG_OK = sealMatches(SIG_DIGEST) && SEAL_TOKEN === SIG_TOKEN
@@ -39,6 +40,14 @@ const HOST = argv('host', process.env.LP_HOST || '127.0.0.1')
 
 const ok = (res, data, code = 200) => json(res, { ok: true, data }, code)
 const fail = (res, code, message, hint, status = 200) => json(res, { ok: false, error: { code, message, hint } }, status)
+const sessionFilePath = () => path.join(dataRoot(), 'data', 'session.json')
+const dataInfo = () => ({
+  dataRoot: dataRoot(),
+  sessionFile: sessionFilePath(),
+  sessionExists: fs.existsSync(sessionFilePath()),
+  execPath: process.execPath,
+  sea: IS_SEA,
+})
 const CORS_ORIGINS = (process.env.LP_CORS || '').split(',').map((x) => x.trim()).filter(Boolean)
 
 function applyCors (req, res) {
@@ -228,74 +237,28 @@ function failNoFingerprint (res, s) {
     'NO_FINGERPRINT',
     `缺少设备指纹：${miss.join('、')}`,
     miss.includes('mobileDeviceId')
-      ? `4.3.3 必须带 App 真实发出的 mobileDeviceId（空串会让 key= 通道回「0 系统错误」）。点「从本地桥同步」会自动读 App 的 WebView 存储；读不到就先在手机上打开 App 点一次「我的」，再同步`
+      ? `4.3.3 必须带 App 真实发出的 mobileDeviceId（空串会让 key= 通道回「0 系统错误」）。点「从本地桥同步」会依次读 App 的 WebView 存储、data/device.json 记住的指纹、App 数据里的 UUID 候选，最后直接从 App 进程内存里读签名原文取真值（读到一次就记住）；全程只用到 adb 与 root`
       : '请在登录页或设置页填写设备的 mobileModel / mobileOsVersion（抓包里同一账号那三项原样填），或用「从本地桥同步」从真机采集',
   )
 }
 
-async function syncFromDevice({ uid = 0, serial = '', fingerprint = {} } = {}) {
-  let useUid = Number(uid) || 0
-  if (!useUid) {
-    try {
-      const { readDeviceMeta, scanAllHex } = await import('../scripts/lib/auth.mjs')
-      const meta = await readDeviceMeta({ serial }).catch(() => null)
-      if (meta?.uid) useUid = meta.uid
-      if (!useUid) {
-        const scan = await scanAllHex({ serial })
-        const guess = scan.ok ? (scan.cands?.uids || []).find((u) => u.value) : null
-        if (guess) useUid = guess.value
-      }
-    } catch {   }
-  }
-  const disk = store.load()
-
-  let dev = {}
-  try {
-    dev = await deviceInfo({ serial })
-  } catch {   }
-
-  const pick = (v) => (v === undefined || v === null || String(v).trim() === '' ? undefined : String(v).trim())
-  const fp = {
-    mobileModel: pick(fingerprint.mobileModel) ?? pick(dev.mobileModel) ?? pick(disk.mobileModel),
-    mobileDeviceId: fingerprint.mobileDeviceId !== undefined ? String(fingerprint.mobileDeviceId).trim() : undefined,
-    mobileOsVersion: pick(fingerprint.mobileOsVersion) ?? pick(dev.mobileOsVersion) ?? pick(disk.mobileOsVersion),
-  }
-  const alt = disk.mobileModel && disk.mobileModel !== fp.mobileModel
-    ? [{ mobileModel: disk.mobileModel, mobileOsVersion: disk.mobileOsVersion, mobileDeviceId: '' }]
-    : []
-  const r = await loginFromDevice({ uid: useUid, serial, verify: true, fingerprints: alt, ...fp })
-  if (!r.ok) {
+async function syncFromDevice({ serial = '' } = {}) {
+  const { grabAll } = await import('../scripts/grab.mjs')
+  const g = await grabAll({ serial, dry: false, quiet: true })
+  if (!g.ok) {
     return {
       ok: false,
-      status: r.status,
-      info: r.info,
-      error: r.error,
-      needUid: !!r.needUid,
-      needFingerprint: !!r.needFingerprint,
-      missing: r.missing || [],
-      trace: r.trace || [],
+      code: 'GRAB_FAILED',
+      status: 0,
+      info: '',
+      error: g.error || '设备采集失败',
+      hint: (g.trace || []).slice(-4).join(' | ') || '需要 root 设备；无 root 请用 HAR 导入或手工填 token',
+      trace: g.trace || [],
+      ms: g.ms,
     }
   }
-  const keep = {
-    token: r.session.token,
-    uid: r.session.uid,
-    school_id: r.session.school_id,
-    student_num: r.session.student_num,
-    refresh_token: r.session.refresh_token,
-    mobileModel: r.session.mobileModel,
-    mobileDeviceId: r.session.mobileDeviceId,
-    mobileOsVersion: r.session.mobileOsVersion,
-    school_name: r.session.school_name,
-    nick_name: r.session.nick_name,
-    run_zone_id: r.session.run_zone_id,
-    term_id: r.session.term_id,
-  }
   store.invalidate()
-  const kept = Object.fromEntries(
-    Object.entries(keep).filter(([k, v]) => v !== undefined && (v !== '' || (k === 'mobileDeviceId' && !requiresDeviceId()))),
-  )
-  const merged = store.save(kept)
-  return { ok: true, session: merged, verified: !!r.verified, refreshed: !!r.refreshed, trace: r.trace || [] }
+  return { ok: true, session: store.load(), verified: true, root: true, trace: g.trace || [], ms: g.ms }
 }
 
 async function purgeSessionArtifacts () {
@@ -338,9 +301,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') { res.writeHead(204); return res.end() }
     if (!p.startsWith('/api/')) return serveStatic(req, res, p)
 
-    if (p === '/api/health') return ok(res, { ok: true, version: VERSION })
+    if (p === '/api/health') return ok(res, { ok: true, version: VERSION, ...dataInfo() })
 
-    if (p === '/api/meta') return ok(res, { version: VERSION, sig: SIG_SHORT })
+    if (p === '/api/meta') return ok(res, { version: VERSION, sig: SIG_SHORT, ...dataInfo() })
 
     if (p === '/api/session' && req.method === 'POST') {
       const b = await readBody(req)
@@ -402,7 +365,7 @@ const server = http.createServer(async (req, res) => {
           'AUTH_FAILED',
           zone.info || `status=${zone.status}`,
           zone.status === 102
-            ? '该 token 已被其它设备顶掉，请在 App 里重新登录并点「从本地桥同步」'
+            ? `该 token（${String(candidate.token).slice(0, 8)}…）已被其它设备顶掉，请在 App 里重新登录并点「从本地桥同步」`
             : `检查 uid 是否与该 token 匹配；101 更多是设备指纹不对：服务端按 (token, uid, mobileModel, mobileDeviceId, mobileOsVersion) 定位会话，请填抓包里同一账号那三项（当前填的是 ${c.s.mobileModel} / ${c.s.mobileDeviceId ?? '空'} / ${c.s.mobileOsVersion}）`,
         )
       }
@@ -419,7 +382,9 @@ const server = http.createServer(async (req, res) => {
       return ok(res, { session: store.load(), profile: profileOf(zone.dec, user.dec, index.dec) })
     }
     if (p === '/api/session' && req.method === 'GET') {
-      const gate = failNoFingerprint(res, store.load())
+      const s0 = store.load()
+      if (!s0.token || !s0.uid) return fail(res, 'NO_SESSION', '未登录', `会话文件：${sessionFilePath()}（不存在 = 本次请求没有携带服务端会话）`)
+      const gate = failNoFingerprint(res, s0)
       if (gate) return gate
       const c = client()
       if (!c) return fail(res, 'NO_SESSION', '未登录')
@@ -478,24 +443,72 @@ const server = http.createServer(async (req, res) => {
       }
       const serialArg = url.searchParams.get('serial') || String(body.serial || '') || ADB_DEVICE || online[0].serial
       const s = store.load()
+      const cacheInfo = s.token
+        ? { prefix: `${String(s.token).slice(0, 8)}…${String(s.token).slice(-4)}`, source: 'data/session.json', mtime: s.saved_at || '', confidence: 'cache', key: null }
+        : null
       if (wantLive) {
         const r = await syncFromDevice({ uid: uidArg || num(s.uid), serial: serialArg, fingerprint: fpArg })
         if (!r.ok) {
-          const code = r.needFingerprint ? 'NO_FINGERPRINT' : r.needUid ? 'NEED_UID' : r.status === 102 ? 'AUTH_KICKED' : r.status === 101 ? 'AUTH_FAILED' : 'SYNC_FAILED'
-          return fail(res, code, r.error || r.info || '设备同步失败', (r.trace || []).slice(-6).join(' | '))
+          const code = r.code === 'NO_ROOT'
+            ? 'NO_ROOT'
+            : r.code === 'GRAB_FAILED'
+              ? 'GRAB_FAILED'
+              : r.needFingerprint
+              ? 'NO_FINGERPRINT'
+              : r.needUid
+                ? 'NEED_UID'
+                : r.status === 102
+                  ? 'AUTH_KICKED'
+                  : r.status === 101
+                    ? 'AUTH_FAILED'
+                    : 'SYNC_FAILED'
+          const hint = r.code === 'NO_ROOT'
+            ? (r.hint || 'adb shell 未获得 root：在 Magisk/KernelSU 给「Shell」授权后重试')
+            : (r.trace || []).slice(-6).join(' | ')
+          return fail(res, code, r.error || r.info || '设备同步失败', hint)
         }
-        return ok(res, { session: r.session, profile: await profileOrEmpty(r.session), trace: r.trace, verified: r.verified, refreshed: !!r.refreshed })
+        return ok(res, {
+          session: r.session,
+          profile: await profileOrEmpty(r.session),
+          trace: r.trace,
+          verified: r.verified,
+          refreshed: !!r.refreshed,
+          source: 'device',
+          root: r.root ?? null,
+          tokenInfo: r.tokenInfo ?? null,
+        })
       }
       if (!s.token) {
         const r = await syncFromDevice({ uid: uidArg || num(s.uid), serial: serialArg, fingerprint: fpArg })
-        if (r.ok) return ok(res, { session: r.session, profile: await profileOrEmpty(r.session), trace: r.trace, verified: r.verified })
-        const code = r.needFingerprint ? 'NO_FINGERPRINT' : 'NO_SESSION'
-        return fail(res, code, r.error || '本地没有可同步的会话，设备侧也没采到', (r.error || r.trace?.slice(-3).join(' | ') || ''))
+        if (r.ok) {
+          return ok(res, {
+            session: r.session,
+            profile: await profileOrEmpty(r.session),
+            trace: r.trace,
+            verified: r.verified,
+            source: 'device',
+            root: r.root ?? null,
+            tokenInfo: r.tokenInfo ?? null,
+          })
+        }
+        const code = r.code === 'NO_ROOT' ? 'NO_ROOT' : r.needFingerprint ? 'NO_FINGERPRINT' : 'NO_SESSION'
+        return fail(res, code, r.error || '本地没有可同步的会话，设备侧也没采到', r.hint || r.error || r.trace?.slice(-3).join(' | ') || '')
       }
       const miss = fingerprintMissing(s)
       if (miss.length) {
         const r = await syncFromDevice({ uid: uidArg || num(s.uid), serial: serialArg, fingerprint: fpArg })
-        if (r.ok) return ok(res, { session: r.session, profile: await profileOrEmpty(r.session), trace: r.trace, verified: r.verified, repaired: true })
+        if (r.ok) {
+          return ok(res, {
+            session: r.session,
+            profile: await profileOrEmpty(r.session),
+            trace: r.trace,
+            verified: r.verified,
+            repaired: true,
+            source: 'device',
+            root: r.root ?? null,
+            tokenInfo: r.tokenInfo ?? null,
+          })
+        }
         return ok(res, {
           session: s,
           profile: { nick_name: '', school_name: '', avatar: '', total_valid_num: 0, total_valid_distance: 0, week_num: 0, week_distance: 0 },
@@ -503,12 +516,97 @@ const server = http.createServer(async (req, res) => {
           status: -4,
           needFingerprint: true,
           missing: miss,
+          source: 'cache',
+          stale: true,
+          tokenInfo: cacheInfo,
           info: `缺少设备指纹：${miss.join('、')}（服务端用 token+uid+指纹 定位会话）`,
         })
       }
       const v = await health()
       const profile = v.alive ? await profileOrEmpty(s) : { nick_name: '', school_name: '', avatar: '', total_valid_num: 0, total_valid_distance: 0, week_num: 0, week_distance: 0 }
-      return ok(res, { session: s, profile, alive: v.alive, status: v.status, info: v.info })
+      return ok(res, { session: s, profile, alive: v.alive, status: v.status, info: v.info, source: 'cache', stale: !v.alive && v.status === 102, tokenInfo: cacheInfo })
+    }
+
+
+    if (p === '/api/session/scan') {
+      const dev = await device.devices()
+      const online = (dev.list || []).filter((d) => d.state === 'device')
+      if (!online.length) {
+        return fail(
+          res,
+          'NO_DEVICE',
+          '没有检测到可用的 adb 设备，只读扫描不可用',
+          dev.ok === false
+            ? `adb 不可用：${dev.error || '找不到 adb 可执行文件'}`
+            : '请用 USB 连接手机并打开 USB 调试，或先 adb connect host:5555',
+        )
+      }
+      const serialArg = url.searchParams.get('serial') || ADB_DEVICE || online[0].serial
+      const { grabAll } = await import('../scripts/grab.mjs')
+      const g = await grabAll({ serial: serialArg, dry: true, quiet: true })
+      if (!g.ok) {
+        return fail(res, 'SCAN_FAILED', g.error || '只读重读失败', (g.trace || []).slice(-6).join(' | '))
+      }
+      const sess = g.session || {}
+      const tok = String(sess.token || '')
+      const prefix = tok ? `${tok.slice(0, 8)}…${tok.slice(-4)}` : ''
+      const row = {
+        token: tok,
+        prefix,
+        source: 'grab:device',
+        mtime: '',
+        confidence: 'key',
+        key: 'access_token',
+        status: 1,
+        info: '',
+        uid: Number(sess.uid) || 0,
+        alive: true,
+        school_id: Number(sess.school_id) || 0,
+        student_num: String(sess.student_num ?? ''),
+        mobileModel: sess.mobileModel || '',
+        mobileOsVersion: sess.mobileOsVersion || '',
+        mobileDeviceId: sess.mobileDeviceId || '',
+      }
+      return ok(res, {
+        ok: true,
+        serial: g.device ?? serialArg ?? null,
+        root: g.root ?? null,
+        privateReadable: null,
+        uid: row.uid,
+        school_id: row.school_id,
+        student_num: row.student_num,
+        mobileModel: row.mobileModel,
+        mobileOsVersion: row.mobileOsVersion,
+        mobileDeviceId: row.mobileDeviceId,
+        total: 1,
+        candidates: [row],
+        recommended: { token: tok, prefix, source: 'grab:device', mtime: '' },
+        hint: g.keyed === false
+          ? '已找到可用 token，但 key= 通道未确认（跑区/提交可能报 0 系统错误，可先登录核对）'
+          : '已从设备解析出可用 token（本次只读，未写会话）',
+        trace: g.trace || [],
+      })
+    }
+
+    // 显式续期：只有用户主动点「续期会话」才会走 Login/RefreshToken
+    if (p === '/api/session/refresh' && req.method === 'POST') {
+      const s = store.load()
+      if (!s.token || !s.uid) return fail(res, 'NO_SESSION', '未登录：没有可续期的会话')
+      if (!s.refresh_token) {
+        return fail(res, 'NO_REFRESH_TOKEN', '本地没有 refresh_token，无法续期', '请在手机上重新登录后点「从本地桥同步」')
+      }
+      const rf = await refreshSession(s)
+      if (!rf.ok) {
+        return fail(res, 'REFRESH_FAILED', rf.info || `续期失败 status=${rf.status}`, 'refresh_token 也已失效：请在手机上重新登录后用「从本地桥同步」取新 token')
+      }
+      const v = await verifySession({ ...s, token: rf.token, refresh_token: rf.refresh_token })
+      if (!v.ok) {
+        const code = v.status === 102 ? 'AUTH_KICKED' : 'REFRESH_FAILED'
+        return fail(res, code, v.info || `续期后校验失败 status=${v.status}`, '新 token 仍不可用：手机上重新登录一次再同步')
+      }
+      store.save({ token: rf.token, refresh_token: rf.refresh_token })
+      const cur = store.load()
+      return ok(res, { session: cur, profile: await profileOrEmpty(cur), refreshed: true, source: 'refresh' })
     }
 
     if (p === '/api/terms') {

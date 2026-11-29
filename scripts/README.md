@@ -48,6 +48,8 @@ node scripts/verify-login.mjs           # 离线自测
 **手机需要 root 才能全自动**（App `allowBackup=false`、360 加固不可重打包，
 `run-as` / `adb backup` 都用不上）。没有 root 时先 `--probe` 看 logcat 与外部存储有没有收获。
 
+> 现在默认不再“无 root 静默降级”：`adb shell su -c id` 不是 `uid=0` 会直接报 `NO_ROOT`（只读 logcat 的旧 token 会稳定 102）。确实要用 logcat 兜底时设 `LP_ALLOW_NO_ROOT=1`。
+
 
 ---
 
@@ -159,9 +161,11 @@ node scripts/verify-fingerprint.mjs   # 19 项，全离线（假上游按 PROTOC
 href 候选优先且带实测耗时、提交侧空串不首发。改 `lp-client.mjs` / `auth.mjs` /
 `submit.mjs` 的指纹逻辑后必须先跑这个。
 
-`node scripts/sync-device.mjs --dry` 的第 1 候选现在是 **WebView hrefstr**——
-App 真正发出去的 `mobileDeviceId` 只以裸字符串存在 `app_webview_*/Default/Local Storage/leveldb/*`
-（MMKV 里没有这个键），全目录频次排序会把真值埋在噪声后面。
+`node scripts/sync-device.mjs --dry` 的第 1 候选现在是 **WebView hrefstr、`data/device.json`
+记住的值，或 App 进程内存里的签名原文**——App 真正发出去的 `mobileDeviceId` 不落盘，老设备能在
+`app_webview_*/Default/Local Storage/leveldb/*` 里读到，新装 App 上往往一处都没有，
+那就由 `scripts/lib/mem-scan.mjs` 触发一次请求后 `kill -STOP` 定格进程、从
+`/proc/<pid>/mem` 的 dalvik 堆里读出 `mobileDeviceId / mobileModel / mobileOsVersion`。
 
 ---
 
