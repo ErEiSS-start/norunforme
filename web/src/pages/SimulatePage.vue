@@ -84,20 +84,29 @@ function speedBandLabel(v: number): string {
   return '冲刺'
 }
 
-const targetKm = ref(3)
-const paceSec = ref(330)
-const paceText = ref(paceToInput(330))
-const baseSpeed = ref(3.03)
-const speedPattern = ref<SpeedPattern>('smooth')
-const speedVariancePct = ref(20)
+const defaults = {
+  targetKm: 3,
+  baseSpeed: 3.2,
+  speedPattern: 'smooth',
+  speedVariancePct: 40,
+  radius: 25,
+  noisePct: 8,
+} as const
+
+const targetKm = ref<number>(defaults.targetKm)
+const paceSec = ref(Math.round(1000 / defaults.baseSpeed))
+const paceText = ref(paceToInput(paceSec.value))
+const baseSpeed = ref<number>(defaults.baseSpeed)
+const speedPattern = ref<SpeedPattern>(defaults.speedPattern)
+const speedVariancePct = ref<number>(defaults.speedVariancePct)
 const seedInput = ref('')
-const radius = ref(25)
-const noisePct = ref(8)
+const radius = ref<number>(defaults.radius)
+const noisePct = ref<number>(defaults.noisePct)
 const startAt = ref(toLocalInputSec(new Date()))
 
 const startMode = ref<'now' | 'at'>('now')
 
-const nowAnchor = ref('')
+const nowAnchor = ref(startAt.value)
 
 function onStartInput(): void {
   startMode.value = startAt.value === nowAnchor.value ? 'now' : 'at'
@@ -187,6 +196,21 @@ function clearAllTrack(): void {
   toast('已清空路线与生成的轨迹', 'info')
 }
 
+function resetSimulation(): void {
+  clearPath()
+  clearPreview()
+  targetKm.value = defaults.targetKm
+  setSpeed(defaults.baseSpeed)
+  speedPattern.value = defaults.speedPattern
+  speedVariancePct.value = defaults.speedVariancePct
+  seedInput.value = ''
+  radius.value = defaults.radius
+  noisePct.value = defaults.noisePct
+  selectedIds.value = []
+  setStartOffset(0)
+  toast('已清空路线与轨迹，并恢复默认参数', 'info')
+}
+
 function onDemoSchoolChange(): void {
   const school = demoSchoolByKey(store.demoSchool)
   preview.value = null
@@ -203,7 +227,7 @@ function onDemoSchoolChange(): void {
 const pacePresets = [240, 270, 300, 330, 390]
 
 function setSpeed(value: number): void {
-  const nextSpeed = Math.round(clamp(Number(value) || 3.03, MIN_SPEED, MAX_SPEED) * 100) / 100
+  const nextSpeed = Math.round(clamp(Number(value) || defaults.baseSpeed, MIN_SPEED, MAX_SPEED) * 100) / 100
   baseSpeed.value = nextSpeed
   const nextPace = clamp(Math.round(1000 / nextSpeed), MIN_PACE, MAX_PACE)
   paceSec.value = nextPace
@@ -343,10 +367,10 @@ async function generate(): Promise<void> {
   generateError.value = ''
   generateHint.value = ''
   try {
-    const cleanSpeed = Math.round(clamp(Number(baseSpeed.value) || 3.03, MIN_SPEED, MAX_SPEED) * 100) / 100
+    const cleanSpeed = Math.round(clamp(Number(baseSpeed.value) || defaults.baseSpeed, MIN_SPEED, MAX_SPEED) * 100) / 100
     const cleanPace = clamp(Math.round(1000 / cleanSpeed), MIN_PACE, MAX_PACE)
     const cleanKm = clamp(Number(targetKm.value) || MIN_KM, MIN_KM, MAX_KM)
-    const cleanVar = clamp(Math.round(Number(speedVariancePct.value) || 20), 5, 45)
+    const cleanVar = clamp(Math.round(Number(speedVariancePct.value) || defaults.speedVariancePct), 5, 45)
     const body: PreviewRequest = {
       targetKm: cleanKm,
       paceSec: cleanPace,
@@ -926,7 +950,7 @@ onBeforeUnmount(() => {
       <span class="actions__hint">
         {{ speedChanged ? '变速或路线参数已变更，请先点击「生成轨迹」刷新后再提交' : previewAt ? '提交时将直接携带当前生成的变速轨迹与统计数据' : '生成变速轨迹后即可提交' }}
       </span>
-      <UiButton v-if="preview || draftPath.length" variant="ghost" :disabled="generating" @click="clearAllTrack">
+      <UiButton variant="ghost" :disabled="generating" @click="resetSimulation">
         清空重置
       </UiButton>
       <UiButton variant="primary" :loading="generating" :disabled="draftPath.length < 2" @click="generate">生成轨迹</UiButton>
