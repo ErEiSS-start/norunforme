@@ -235,6 +235,7 @@ watch(
 )
 
 async function hydrateFromServer(): Promise<void> {
+  const current = seq
   let session: SessionMeta | null = null
   let profileData: Profile | null = null
   try {
@@ -244,7 +245,7 @@ async function hydrateFromServer(): Promise<void> {
   } catch {
     return
   }
-  if (!session?.token) return
+  if (!session?.token || current !== seq) return
   skipValidateOnce = true
   form.token = session.token
   form.uid = session.uid ? String(session.uid) : ''
@@ -449,6 +450,34 @@ function applyFields(src: FillSource): void {
   if (src.mobileDeviceId) form.mobileDeviceId = src.mobileDeviceId
 }
 
+async function pasteLoginParams(event: ClipboardEvent): Promise<void> {
+  const text = event.clipboardData?.getData('text') ?? ''
+  const params = new URLSearchParams(text.trim())
+  const token = params.get('token')?.trim()
+  const uid = params.get('uid')?.trim()
+  if (!token || !uid) {
+    toast('请粘贴包含 token 和 uid 的完整登录参数', 'warning')
+    return
+  }
+
+  window.clearTimeout(debounceTimer)
+  seq++
+  reset()
+  skipValidateOnce = true
+  Object.assign(form, {
+    token,
+    uid,
+    school_id: params.get('school_id')?.trim() || '0',
+    student_num: params.get('student_num')?.trim() ?? '',
+    mobileModel: params.get('mobileModel')?.trim() ?? '',
+    mobileDeviceId: params.get('mobileDeviceId')?.trim() ?? '',
+    mobileOsVersion: params.get('mobileOsVersion')?.trim() ?? '',
+  })
+  await nextTick()
+  skipValidateOnce = false
+  toast('已填入登录参数，检查后点击「进入控制台」', 'success')
+}
+
 function applyCandidate(row: TokenCandidate): void {
   if (!row) return
   form.token = row.token
@@ -578,6 +607,17 @@ const statusLabel = computed(() => {
         </div>
 
         <form class="login__form" @submit.prevent="submit">
+          <UiField label="粘贴登录参数" hint="粘贴后自动填入下方表单">
+            <textarea
+              class="inp inp--mono login__paste"
+              rows="2"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="version=…&amp;mobileModel=…&amp;uid=…&amp;token=…"
+              @paste.prevent="pasteLoginParams"
+            ></textarea>
+          </UiField>
+
           <UiField label="Token" required :hint="tokenHint">
             <input
               v-model="form.token"
@@ -887,6 +927,10 @@ const statusLabel = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.login__paste {
+  resize: vertical;
 }
 
 .login__grid {
