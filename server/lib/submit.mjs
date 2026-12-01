@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { LepaoClient } from './lp-client.mjs'
 import { ossPut, packTrackFile, callbackHeader, RUN_RECORD_PREFIX } from './oss.mjs'
+import { renderMapThumbnail } from './mapshot.mjs'
 import { analyzeStats, diagnose, verdictOf } from './sim.mjs'
 import { load, save } from './session.mjs'
 import { repairKeyedFingerprint } from '../../scripts/lib/auth.mjs'
@@ -69,6 +70,18 @@ export class SubmitJob {
     const intervalMs = meta.intervalMs || 1800
 
     const stats = analyzeStats(pts, intervalMs)
+    const ptSpeeds = pts.map((p) => Number(p.s) || 0).filter((v) => v > 0)
+    const minS = ptSpeeds.length ? +Math.min(...ptSpeeds).toFixed(2) : stats.minSpeed ?? 0
+    const maxS = ptSpeeds.length ? +Math.max(...ptSpeeds).toFixed(2) : stats.maxSpeed ?? 0
+    this.submittedTrack = {
+      speedPattern: meta.speedPattern === 'intervals' || meta.speedPattern === 'steady' ? meta.speedPattern : 'smooth',
+      baseSpeed: Number(meta.baseSpeed) > 0 ? +Number(meta.baseSpeed).toFixed(2) : stats.avgSpeed,
+      speedVariancePct: Number.isFinite(Number(meta.speedVariancePct)) ? Number(meta.speedVariancePct) : 20,
+      minSpeed: minS,
+      maxSpeed: maxS,
+      stats,
+      pointCount: pts.length,
+    }
 
     const okAuth = await this.step('auth', '鉴权校验（User/User）', async () => {
       const r = await client.plain('User/User')
@@ -281,19 +294,40 @@ export class SubmitJob {
     }
 
     let ossKey = ''
-    const okOss = await this.step('oss', '轨迹上传 OSS（getOssSts + PUT）', async () => {
+    const pad2 = (n) => String(n).padStart(2, '0')
+    const dImg = new Date(endTs * 1000)
+    const imgDay = `${dImg.getFullYear()}-${pad2(dImg.getMonth() + 1)}-${pad2(dImg.getDate())}`
+    const shotSeg = String(100 + Math.floor(Math.random() * 800))
+    const fileImg = `Public/Upload/pic/run_photo_screenshotImage/${imgDay}/${shotSeg}/${randomUUID()}.png`
+
+    const okOss = await this.step('oss', '轨迹与地图缩略图上传 OSS（getOssSts + PUT）', async () => {
       const r = await client.keyed('report/getOssSts')
       if (r.status !== 1 || !r.dec) throw new Error(`STS 获取失败 status=${r.status} ${r.info || ''}`)
       const sts = r.dec
-      const pad = (n) => String(n).padStart(2, '0')
-      const dEnd = new Date(endTs * 1000)
-      const dayDir = `${dEnd.getFullYear()}-${pad(dEnd.getMonth() + 1)}-${pad(dEnd.getDate())}`
+      const cb = callbackHeader(sts)
       const seg = String(100 + Math.floor(Math.random() * 900))
-      ossKey = `${RUN_RECORD_PREFIX}/${dayDir}/${seg}/${randomUUID()}.txt`
+      ossKey = `${RUN_RECORD_PREFIX}/${imgDay}/${seg}/${randomUUID()}.txt`
       const body = packTrackFile(pts)
-      const up = await ossPut(sts, ossKey, body, 'text/plain', callbackHeader(sts))
+      const up = await ossPut(sts, ossKey, body, 'text/plain', cb)
       if (!up.ok) throw new Error(`PUT ${up.status} ${up.body || ''}`)
-      return `${(body.length / 1024).toFixed(1)} KB → ${ossKey}${up.status === 203 ? '（203 回调失败但已落盘）' : ''}`
+
+      let imgNote = '缩略图跳过'
+      const shot = await renderMapThumbnail({
+        points: pts,
+        checkpoints: planned.length ? planned : cps.filter((c) => c.hit),
+      }).catch(() => null)
+      if (shot && shot.buffer) {
+        let imgUp = await ossPut(sts, fileImg, shot.buffer, 'image/png', cb)
+        if (!imgUp.ok && cb) {
+          imgUp = await ossPut(sts, fileImg, shot.buffer, 'image/png', '')
+        }
+        imgNote = imgUp.ok
+          ? `缩略图 ${(shot.buffer.length / 1024).toFixed(1)} KB（瓦片 ${shot.tilesOk}/${shot.tilesTotal}）`
+          : `缩略图未落盘(${imgUp.status})`
+      }
+
+      const speedSpan = `${this.submittedTrack.minSpeed}~${this.submittedTrack.maxSpeed} m/s`
+      return `轨迹 ${(body.length / 1024).toFixed(1)} KB（${pts.length} 点 · 速度 ${speedSpan}）+ ${imgNote} → ${ossKey}${up.status === 203 ? '（203 已落盘）' : ''}`
     })
     if (!okOss) {
       this.finish(false, ['轨迹文件没传到 OSS：结算必然回 100，本次未提交'])
@@ -363,11 +397,6 @@ export class SubmitJob {
         time: absTimeOf(idx),
       }
     })
-    const dImg = new Date(endTs * 1000)
-    const pad2 = (n) => String(n).padStart(2, '0')
-    const imgDay = `${dImg.getFullYear()}-${pad2(dImg.getMonth() + 1)}-${pad2(dImg.getDate())}`
-    const shotSeg = String(100 + Math.floor(Math.random() * 800))
-    const fileImg = `Public/Upload/pic/run_photo_screenshotImage/${imgDay}/${shotSeg}/${randomUUID()}.png`
     const recordStr = randomBytes(16).toString('hex')
 
     const stopOk = await this.step('stop', '结束跑步并结算（stopRunV278）', async () => {
@@ -448,7 +477,12 @@ export class SubmitJob {
   }
 
   toJSON () {
-    return { state: this.state, steps: this.steps, verdict: this.verdict }
+    return {
+      state: this.state,
+      steps: this.steps,
+      verdict: this.verdict,
+      submittedTrack: this.submittedTrack || null,
+    }
   }
 }
 

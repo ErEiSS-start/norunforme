@@ -196,6 +196,15 @@ export function analyzeStats (points, intervalMs = 1800) {
   const avg = vels.length ? speedSum / vels.length : 0
   const sorted = [...vels].sort((a, b) => a - b)
   const p98 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.98))] : 0
+  const ptSpeeds = points.map((p) => Number(p.s) || 0).filter((v) => v > 0)
+  const ptSorted = [...ptSpeeds].sort((a, b) => a - b)
+  const ptP98 = ptSorted.length ? ptSorted[Math.min(ptSorted.length - 1, Math.floor(ptSorted.length * 0.98))] : 0
+  const minSpeed = ptSorted.length ? ptSorted[0] : (sorted[0] ?? 0)
+  const ptMean = ptSpeeds.length ? ptSpeeds.reduce((a, b) => a + b, 0) / ptSpeeds.length : avg
+  const speedStd = ptSpeeds.length
+    ? Math.sqrt(ptSpeeds.reduce((a, b) => a + (b - ptMean) ** 2, 0) / ptSpeeds.length)
+    : 0
+  const effMax = Math.max(p98, ptP98)
   const noisePct = dist > 0 ? Math.min(100, ((rawDist - dist) / dist) * 100) : 0
   const durationSec = points.length * dt
   const distanceKm = dist / 1000
@@ -203,8 +212,10 @@ export function analyzeStats (points, intervalMs = 1800) {
     distanceKm: +distanceKm.toFixed(3),
     durationSec: Math.round(durationSec),
     paceSecPerKm: distanceKm > 0 ? Math.round(durationSec / distanceKm) : 0,
-    maxSpeed: +p98.toFixed(2),
+    minSpeed: +minSpeed.toFixed(2),
+    maxSpeed: +effMax.toFixed(2),
     avgSpeed: +avg.toFixed(2),
+    speedStd: +speedStd.toFixed(2),
     pointCount: points.length,
     noisePct: +Math.max(0, noisePct).toFixed(1),
   }
@@ -216,7 +227,10 @@ export function diagnose (stats, rules) {
     out.push({ key, label, level: ok ? (warn ? 'warn' : 'pass') : 'fail', value, detail })
 
   push('maxSpeed', '最高速度', stats.maxSpeed <= 6.5, `${stats.maxSpeed} m/s`, '真人跑步峰值一般 ≤ 6.5 m/s（3′00″/km）')
-  push('avgSpeed', '平均速度', stats.avgSpeed >= 1.0 && stats.avgSpeed <= 5.6, `${stats.avgSpeed} m/s`, '低于 1.0 或高于 5.6 都不像跑步')
+  const stdNote = Number.isFinite(stats.speedStd) && stats.speedStd > 0
+    ? `区间 ${stats.minSpeed ?? '--'}~${stats.maxSpeed} m/s · 波动 σ=${stats.speedStd} m/s`
+    : '低于 1.0 或高于 5.6 都不像跑步'
+  push('avgSpeed', '平均速度', stats.avgSpeed >= 1.0 && stats.avgSpeed <= 5.6, `${stats.avgSpeed} m/s`, stats.avgSpeed >= 1.0 && stats.avgSpeed <= 5.6 ? stdNote : '低于 1.0 或高于 5.6 都不像跑步')
   push('pace', '配速', stats.paceSecPerKm >= (rules?.maxPaceSec ?? 180) && stats.paceSecPerKm <= (rules?.minPaceSec ?? 540),
     `${Math.floor(stats.paceSecPerKm / 60)}'${String(stats.paceSecPerKm % 60).padStart(2, '0')}"`,
     `合格区间 ${Math.floor((rules?.maxPaceSec ?? 180) / 60)}'00" ~ ${Math.floor((rules?.minPaceSec ?? 540) / 60)}'00"`)

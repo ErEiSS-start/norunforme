@@ -6,10 +6,20 @@ const md5b64 = (buf) => crypto.createHash('md5').update(buf).digest('base64')
 export const RUN_RECORD_PREFIX = 'Public/Upload/file/run_record'
 
 export function packTrackFile (points) {
+  const clean = (points || []).map((p) => {
+    const item = {
+      a: Number(p.a),
+      o: Number(p.o),
+      s: +Number(p.s ?? 0).toFixed(2),
+      l: Number(p.l ?? 1),
+    }
+    if (p.p !== undefined && p.p !== null) item.p = Number(p.p)
+    return item
+  })
   const key = Buffer.from('Wet2C8d34f62ndi3')
   const iv = Buffer.from('K6iv85jBD8jgf32D')
   const c = crypto.createCipheriv('aes-128-cbc', key, iv)
-  const ct = Buffer.concat([c.update(Buffer.from(JSON.stringify(points), 'utf8')), c.final()])
+  const ct = Buffer.concat([c.update(Buffer.from(JSON.stringify(clean), 'utf8')), c.final()])
   return ct.toString('base64').replace(/(.{76})/g, '$1\n') + '\n'
 }
 

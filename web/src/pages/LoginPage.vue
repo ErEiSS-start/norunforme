@@ -521,7 +521,7 @@ const statusLabel = computed(() => {
         <div class="login__demo-entry">
           <button type="button" class="login__demo-key" @click="enterDemo">
             <span class="login__demo-key-dot" aria-hidden="true"></span>
-            <span class="login__demo-key-text">演示账号</span>
+            <span class="login__demo-key-text">{{ route.query.demo === 'speed' ? '进入变速演示' : '演示账号' }}</span>
             <span class="login__demo-key-tag">免登录</span>
           </button>
 

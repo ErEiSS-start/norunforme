@@ -28,6 +28,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: 'update:path', value: Array<[number, number]>): void
+  (e: 'clear'): void
 }>()
 
 const el = ref<HTMLDivElement | null>(null)
@@ -311,11 +312,12 @@ function closeLoop(): void {
   emit('update:path', drawn)
 }
 
-function clearDraft(): void {
+function clearDraft(notifyClear = false): void {
   drawn = []
   fitted = false
   renderDraft()
   emit('update:path', [])
+  if (notifyClear) emit('clear')
 }
 
 function fitAll(): void {
@@ -360,7 +362,7 @@ defineExpose({ undo, closeLoop, clearDraft, fitAll, lengthText, setBase })
       <template v-if="drawable">
         <button type="button" class="tmap__btn" title="撤销上一个点" @click="undo">撤销</button>
         <button type="button" class="tmap__btn" title="把终点连回起点" @click="closeLoop">闭合</button>
-        <button type="button" class="tmap__btn" title="清空路径" @click="clearDraft">清空</button>
+        <button type="button" class="tmap__btn" title="清空手绘路线与已生成轨迹" @click="clearDraft(true)">清空</button>
         <button type="button" class="tmap__btn" title="缩放到全部内容" @click="fitAll">全图</button>
       </template>
       <span class="tmap__sep"></span>

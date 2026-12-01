@@ -5,6 +5,7 @@ import { errorHint, errorText, fetchSubmit, fetchZone, previewTrack, submitTrack
 import type {
   PreviewRequest,
   PreviewResponse,
+  SpeedPattern,
   SubmitStatus,
   TrackCheckpoint,
   ZoneCheckpoint,
@@ -24,6 +25,7 @@ import { demoSchoolByKey } from '../lib/demo'
 import { toast } from '../lib/toast'
 import DiagList from '../components/DiagList.vue'
 import DemoSchoolSwitch from '../components/DemoSchoolSwitch.vue'
+import SpeedChart from '../components/SpeedChart.vue'
 import TrackMap from '../components/TrackMap.vue'
 import UiButton from '../components/ui/UiButton.vue'
 import UiCard from '../components/ui/UiCard.vue'
@@ -57,12 +59,37 @@ function toLocalInputSec(date: Date): string {
 
 const MIN_KM = 1.5
 const MAX_KM = 10
-const MIN_PACE = 180
-const MAX_PACE = 540
+const MIN_SPEED = 1.2
+const MAX_SPEED = 5.6
+const MIN_PACE = Math.round(1000 / MAX_SPEED)
+const MAX_PACE = Math.round(1000 / MIN_SPEED)
+const speedMarks = [
+  { value: 1.5, label: '步行' },
+  { value: 2.5, label: '慢跑' },
+  { value: 3.2, label: '常速' },
+  { value: 4.2, label: '快跑' },
+  { value: 5.2, label: '冲刺' },
+]
+const speedPatternLabels = {
+  smooth: '平滑速度浮动',
+  intervals: '快慢交替',
+  steady: '均衡稳速',
+} satisfies Record<SpeedPattern, string>
+
+function speedBandLabel(v: number): string {
+  if (v < 1.9) return '步行'
+  if (v < 2.9) return '慢跑'
+  if (v < 3.8) return '常速'
+  if (v < 4.8) return '快跑'
+  return '冲刺'
+}
 
 const targetKm = ref(3)
 const paceSec = ref(330)
 const paceText = ref(paceToInput(330))
+const baseSpeed = ref(3.03)
+const speedPattern = ref<SpeedPattern>('smooth')
+const speedVariancePct = ref(20)
 const seedInput = ref('')
 const radius = ref(25)
 const noisePct = ref(8)
@@ -144,6 +171,22 @@ function clearPath(): void {
   mapRef.value?.clearDraft()
 }
 
+function clearPreview(): void {
+  preview.value = null
+  generatedParams.value = null
+  previewAt.value = 0
+  timeHintStale.value = false
+  generateError.value = ''
+  generateHint.value = ''
+  setPreviewCache(null)
+}
+
+function clearAllTrack(): void {
+  clearPath()
+  clearPreview()
+  toast('已清空路线与生成的轨迹', 'info')
+}
+
 function onDemoSchoolChange(): void {
   const school = demoSchoolByKey(store.demoSchool)
   preview.value = null
@@ -157,16 +200,21 @@ function onDemoSchoolChange(): void {
   toast(`已切换到 ${school.name}，重新绘制路线后会按该校跑区生成轨迹`, 'info')
 }
 
-const pacePresets = [270, 300, 330, 360, 390]
+const pacePresets = [240, 270, 300, 330, 390]
 
-watch(paceSec, (value) => {
-  const next = paceToInput(value)
-  if (parsePace(paceText.value) !== value) paceText.value = next
-})
+function setSpeed(value: number): void {
+  const nextSpeed = Math.round(clamp(Number(value) || 3.03, MIN_SPEED, MAX_SPEED) * 100) / 100
+  baseSpeed.value = nextSpeed
+  const nextPace = clamp(Math.round(1000 / nextSpeed), MIN_PACE, MAX_PACE)
+  paceSec.value = nextPace
+  paceText.value = paceToInput(nextPace)
+}
 
 function setPace(value: number): void {
-  paceSec.value = clamp(Math.round(value), MIN_PACE, MAX_PACE)
-  paceText.value = paceToInput(paceSec.value)
+  const nextPace = clamp(Math.round(value), MIN_PACE, MAX_PACE)
+  paceSec.value = nextPace
+  paceText.value = paceToInput(nextPace)
+  baseSpeed.value = Math.round((1000 / nextPace) * 100) / 100
 }
 
 function onPaceTextChange(): void {
@@ -178,11 +226,46 @@ function onPaceTextChange(): void {
   setPace(parsed)
 }
 
+function isMarkActive(markValue: number): boolean {
+  return Math.abs(baseSpeed.value - markValue) < 0.04
+}
+
+const estimatedSpeedRange = computed(() => {
+  const amp = speedPattern.value === 'steady' ? 0.045 : speedVariancePct.value / 100
+  const lo = Math.max(0.65, +(baseSpeed.value * (1 - amp)).toFixed(2))
+  const hi = Math.min(6.3, +(baseSpeed.value * (1 + amp)).toFixed(2))
+  const loBand = speedBandLabel(lo)
+  const hiBand = speedBandLabel(hi)
+  const bandText = loBand === hiBand ? loBand : `${loBand} ↔ ${hiBand}`
+  return `${lo.toFixed(2)} ~ ${hi.toFixed(2)} m/s（${bandText}）`
+})
+
 function randomSeed(): void {
   seedInput.value = String(Math.floor(Math.random() * 900000) + 100000)
 }
 
 const preview = ref<PreviewResponse | null>(null)
+const generatedParams = ref<{
+  targetKm: number
+  baseSpeed: number
+  speedPattern: SpeedPattern
+  speedVariancePct: number
+  noisePct: number
+  radius: number
+} | null>(null)
+
+const speedChanged = computed(() => {
+  if (!preview.value || !generatedParams.value) return false
+  const g = generatedParams.value
+  return (
+    Math.abs(baseSpeed.value - g.baseSpeed) > 0.01 ||
+    speedPattern.value !== g.speedPattern ||
+    (speedPattern.value !== 'steady' && speedVariancePct.value !== g.speedVariancePct) ||
+    Math.abs(Number(targetKm.value) - g.targetKm) > 0.01 ||
+    noisePct.value !== g.noisePct ||
+    radius.value !== g.radius
+  )
+})
 const generating = ref(false)
 const generateError = ref('')
 const generateHint = ref('')
@@ -229,18 +312,19 @@ const statItems = computed(() => {
   const diagTotal = preview.value?.diagnostics.length ?? 0
   const distance = Number(stats?.distanceKm ?? 0)
   const duration = Number(stats?.durationSec ?? 0)
+  const minS = stats?.minSpeed ?? (speeds.value.length ? Math.min(...speeds.value) : undefined)
   return [
     { label: '实测距离', value: fmtKm(stats?.distanceKm), unit: 'km' },
+    { label: '里程偏差', value: signedKm(distance - Number(targetKm.value)), unit: 'km' },
     { label: '用时', value: fmtDuration(stats?.durationSec), unit: '' },
     { label: '平均配速', value: fmtPace(stats?.paceSecPerKm), unit: '/km' },
-    { label: '轨迹点', value: fmtInt(stats?.pointCount), unit: '个' },
     { label: '平均速度', value: fmtFixed(stats?.avgSpeed, 2), unit: 'm/s' },
-    { label: '最高速度', value: fmtFixed(stats?.maxSpeed, 2), unit: 'm/s' },
+    { label: '速度区间', value: stats ? `${fmtFixed(minS, 2)}~${fmtFixed(stats?.maxSpeed, 2)}` : '--', unit: 'm/s' },
+    { label: '轨迹点', value: fmtInt(stats?.pointCount), unit: '个' },
     { label: 'GPS 噪声', value: fmtPct(stats?.noisePct), unit: '' },
-    { label: '目标里程', value: fmtKm(Number(targetKm.value)), unit: 'km' },
-    { label: '里程偏差', value: signedKm(distance - Number(targetKm.value)), unit: 'km' },
     { label: '打卡命中', value: `${hitCount.value}/${total}`, unit: '个' },
     { label: '诊断通过', value: `${passed}/${diagTotal}`, unit: '项' },
+    { label: '速度波动', value: fmtFixed(stats?.speedStd ?? 0, 2), unit: 'm/s' },
     { label: '预估步数', value: fmtInt((duration * 176) / 60), unit: '步' },
   ]
 })
@@ -259,9 +343,16 @@ async function generate(): Promise<void> {
   generateError.value = ''
   generateHint.value = ''
   try {
+    const cleanSpeed = Math.round(clamp(Number(baseSpeed.value) || 3.03, MIN_SPEED, MAX_SPEED) * 100) / 100
+    const cleanPace = clamp(Math.round(1000 / cleanSpeed), MIN_PACE, MAX_PACE)
+    const cleanKm = clamp(Number(targetKm.value) || MIN_KM, MIN_KM, MAX_KM)
+    const cleanVar = clamp(Math.round(Number(speedVariancePct.value) || 20), 5, 45)
     const body: PreviewRequest = {
-      targetKm: clamp(Number(targetKm.value) || MIN_KM, MIN_KM, MAX_KM),
-      paceSec: clamp(Number(paceSec.value) || 330, MIN_PACE, MAX_PACE),
+      targetKm: cleanKm,
+      paceSec: cleanPace,
+      baseSpeed: cleanSpeed,
+      speedPattern: speedPattern.value,
+      speedVariancePct: cleanVar,
       seed: seedInput.value.trim() === '' ? null : Number(seedInput.value),
       startAt: startAt.value || toLocalInputSec(new Date()),
       startMode: startMode.value,
@@ -272,6 +363,14 @@ async function generate(): Promise<void> {
     }
     const result = await previewTrack(body)
     preview.value = result.data
+    generatedParams.value = {
+      targetKm: cleanKm,
+      baseSpeed: cleanSpeed,
+      speedPattern: speedPattern.value,
+      speedVariancePct: cleanVar,
+      noisePct: noisePct.value,
+      radius: radius.value,
+    }
     timeHintStale.value = false
     if (!selectedIds.value.length && result.data.anchored?.length) {
       selectedIds.value = result.data.anchored.map((x) => x.id)
@@ -283,10 +382,17 @@ async function generate(): Promise<void> {
       stats: result.data.stats,
       diagnostics: result.data.diagnostics,
       verdict: result.data.verdict,
+      baseSpeed: result.data.baseSpeed ?? cleanSpeed,
+      speedPattern: result.data.speedPattern ?? speedPattern.value,
+      speedVariancePct: result.data.speedVariancePct ?? cleanVar,
       createdAt: Date.now(),
       params: {
         targetKm: body.targetKm,
         paceSec: body.paceSec,
+        baseSpeed: cleanSpeed,
+        speedPattern: speedPattern.value,
+        speedVariancePct: cleanVar,
+        path: draftPath.value.map((p) => [p[0], p[1]] as [number, number]),
         seed: body.seed,
         startAt: body.startAt,
         startMode: startMode.value,
@@ -295,13 +401,13 @@ async function generate(): Promise<void> {
       },
     })
     toast(
-      result.data.verdict.pass ? '轨迹已生成，判定通过' : '轨迹已生成，' + result.data.verdict.reasons.length + ' 项未通过',
+      result.data.verdict.pass ? '变速轨迹已生成，判定通过' : '变速轨迹已生成，' + result.data.verdict.reasons.length + ' 项未通过',
       result.data.verdict.pass ? 'success' : 'warning',
     )
   } catch (e) {
     generateError.value = errorText(e)
     generateHint.value = errorHint(e)
-  toast(`生成失败：${errorText(e)}`, 'danger')
+    toast(`生成失败：${errorText(e)}`, 'danger')
   } finally {
     generating.value = false
   }
@@ -346,7 +452,8 @@ function startPolling(): void {
 }
 
 async function runSubmit(): Promise<void> {
-  if (!preview.value) return
+  const track = preview.value
+  if (!track || speedChanged.value) return
   stopPolling()
   submitting.value = true
   submitError.value = ''
@@ -354,12 +461,31 @@ async function runSubmit(): Promise<void> {
   submitId.value = ''
   submitStatus.value = null
   try {
+    const ptSpeeds = track.points.map((p) => Number(p.s) || 0).filter((v) => v > 0)
+    const minS = ptSpeeds.length ? +Math.min(...ptSpeeds).toFixed(2) : (track.stats.minSpeed ?? 0)
+    const maxS = ptSpeeds.length ? +Math.max(...ptSpeeds).toFixed(2) : track.stats.maxSpeed
+    const activePattern = track.speedPattern ?? speedPattern.value
+    const activeBase = track.baseSpeed ?? baseSpeed.value
+    const activeVar = track.speedVariancePct ?? speedVariancePct.value
     const result = await submitTrack({
-      points: preview.value.points,
-      checkpoints: preview.value.checkpoints,
+      points: track.points,
+      checkpoints: track.checkpoints,
+      submittedTrack: {
+        speedPattern: activePattern,
+        baseSpeed: activeBase,
+        speedVariancePct: activeVar,
+        minSpeed: minS,
+        maxSpeed: maxS,
+        stats: track.stats,
+        pointCount: track.points.length,
+      },
       meta: {
         targetKm: Number(targetKm.value),
-        paceSec: Number(paceSec.value),
+        previewKm: track.stats.distanceKm,
+        paceSec: track.stats.paceSecPerKm || Number(paceSec.value),
+        baseSpeed: activeBase,
+        speedPattern: activePattern,
+        speedVariancePct: activeVar,
         seed: seedInput.value.trim() === '' ? null : Number(seedInput.value),
         startAt: startAt.value,
         startTs: toLocalTs(startAt.value),
@@ -387,7 +513,11 @@ async function runSubmit(): Promise<void> {
 
 function openSubmit(): void {
   if (!preview.value) {
-    toast('请先在地图上绘制路径', 'warning')
+    toast('请先在地图上绘制路径并生成轨迹', 'warning')
+    return
+  }
+  if (speedChanged.value) {
+    toast('变速或轨迹参数已变更，请先点击「生成轨迹」刷新后再提交', 'warning')
     return
   }
   modalOpen.value = true
@@ -431,20 +561,40 @@ onMounted(() => {
   void loadZone()
   const cached = store.preview
   if (!cached) return
+  const cachedBase = cached.baseSpeed ?? cached.params.baseSpeed ?? +(1000 / (cached.params.paceSec || 330)).toFixed(2)
+  const cachedPattern: SpeedPattern = cached.speedPattern ?? cached.params.speedPattern ?? 'smooth'
+  const cachedVar = cached.speedVariancePct ?? cached.params.speedVariancePct ?? 20
   preview.value = {
     points: cached.points,
     checkpoints: cached.checkpoints,
     stats: cached.stats,
     diagnostics: cached.diagnostics,
     verdict: cached.verdict,
+    baseSpeed: cachedBase,
+    speedPattern: cachedPattern,
+    speedVariancePct: cachedVar,
   }
+  baseSpeed.value = cachedBase
+  speedPattern.value = cachedPattern
+  speedVariancePct.value = cachedVar
   previewAt.value = cached.createdAt
   targetKm.value = cached.params.targetKm
   paceSec.value = cached.params.paceSec
   paceText.value = paceToInput(cached.params.paceSec)
+  if (Array.isArray(cached.params.path) && cached.params.path.length >= 2) {
+    draftPath.value = cached.params.path.map((p) => [Number(p[0]), Number(p[1])] as [number, number])
+  }
 
   radius.value = cached.params.radius
   if (typeof cached.params.noisePct === 'number') noisePct.value = cached.params.noisePct
+  generatedParams.value = {
+    targetKm: cached.params.targetKm,
+    baseSpeed: cachedBase,
+    speedPattern: cachedPattern,
+    speedVariancePct: cachedVar,
+    noisePct: typeof cached.params.noisePct === 'number' ? cached.params.noisePct : 8,
+    radius: cached.params.radius,
+  }
   const cachedMode = cached.params.startMode === 'at' ? 'at' : 'now'
   nowAnchor.value = cachedMode === 'now' ? cached.params.startAt : ''
   startAt.value = cached.params.startAt
@@ -491,10 +641,78 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div class="field-block speed-panel">
+            <label class="field-head" for="sim-base-speed">
+              <span class="field-label">速度滑条（基准）</span>
+              <span class="field-value">
+                {{ fmtFixed(baseSpeed, 2) }} m/s · {{ fmtFixed(baseSpeed * 3.6, 1) }} km/h（{{ speedBandLabel(baseSpeed) }}）
+              </span>
+            </label>
+            <input
+              id="sim-base-speed"
+              class="range"
+              type="range"
+              :min="MIN_SPEED"
+              :max="MAX_SPEED"
+              step="0.05"
+              :value="baseSpeed"
+              :aria-valuetext="`${fmtFixed(baseSpeed, 2)} 米每秒，${speedBandLabel(baseSpeed)}`"
+              @input="setSpeed(Number(($event.target as HTMLInputElement).value))"
+            />
+            <div class="speed-marks" role="group" aria-label="速度刻度">
+              <button
+                v-for="mark in speedMarks"
+                :key="mark.value"
+                type="button"
+                :style="{ left: `${100 * (mark.value - MIN_SPEED) / (MAX_SPEED - MIN_SPEED)}%` }"
+                :aria-label="`${mark.label}，${mark.value} m/s`"
+                :aria-pressed="isMarkActive(mark.value)"
+                @click="setSpeed(mark.value)"
+              >{{ mark.label }}</button>
+            </div>
+            <div class="field-foot">
+              <span class="field-hint">点击刻度快速切换（1.2 ~ 5.6 m/s，与下方配速联动）</span>
+              <input
+                :value="baseSpeed"
+                class="inp field-input"
+                type="number"
+                :min="MIN_SPEED"
+                :max="MAX_SPEED"
+                step="0.05"
+                @change="setSpeed(Number(($event.target as HTMLInputElement).value))"
+              />
+            </div>
+
+            <div class="field-sub">
+              <span class="field-label">变速模式</span>
+              <div class="chips" role="group" aria-label="变速模式">
+                <button
+                  v-for="(label, pattern) in speedPatternLabels"
+                  :key="pattern"
+                  type="button"
+                  class="chip"
+                  :class="{ 'is-active': speedPattern === pattern }"
+                  :aria-pressed="speedPattern === pattern"
+                  @click="speedPattern = pattern"
+                >{{ label }}</button>
+              </div>
+            </div>
+
+            <div v-if="speedPattern !== 'steady'" class="field-sub">
+              <div class="field-head">
+                <span class="field-label">{{ speedPattern === 'intervals' ? '交替变速幅度' : '平滑浮动幅度' }}</span>
+                <span class="field-value">±{{ speedVariancePct }}%</span>
+              </div>
+              <input v-model.number="speedVariancePct" class="range" type="range" min="5" max="45" step="1" />
+              <span class="field-hint">预计波动：{{ estimatedSpeedRange }}</span>
+            </div>
+            <span v-else class="field-hint">均衡稳速：保留约 ±4.5% 自然呼吸微浮（{{ estimatedSpeedRange }}）</span>
+          </div>
+
           <div class="field-block">
             <div class="field-head">
               <span class="field-label">目标配速</span>
-              <span class="field-value">{{ fmtPace(paceSec) }}</span>
+              <span class="field-value">{{ fmtPace(paceSec) }}/km</span>
             </div>
             <input
               class="range"
@@ -506,7 +724,7 @@ onBeforeUnmount(() => {
               @input="setPace(Number(($event.target as HTMLInputElement).value))"
             />
             <div class="field-foot">
-              <span class="field-hint">3'00" ~ 9'00"</span>
+              <span class="field-hint">跑区合格通常 3'00" ~ 9'00"</span>
               <input
                 v-model="paceText"
                 class="inp field-input"
@@ -634,12 +852,14 @@ onBeforeUnmount(() => {
           <UiTag v-if="preview?.missed?.length" tone="warning">未覆盖 {{ preview?.missed?.length }} 点</UiTag>
           <UiTag v-if="draftPath.length" tone="neutral">手绘 {{ draftPath.length }} 点</UiTag>
           <UiButton v-if="draftPath.length" size="sm" variant="ghost" @click="clearPath">清除手绘</UiButton>
+          <UiButton v-if="preview" size="sm" variant="ghost" @click="clearPreview">清除轨迹</UiButton>
         </template>
         <TrackMap
           ref="mapRef"
           drawable
           :path="draftPath"
           @update:path="onPathUpdate"
+          @clear="clearAllTrack"
           :points="preview?.points ?? []"
           :checkpoints="mapCheckpoints"
           :height="520"
@@ -673,6 +893,19 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div class="diag-block">
+            <div class="diag-block__head">
+              <span class="diag-block__title">速度曲线</span>
+              <span class="diag-block__meta">
+                {{ speedPatternLabels[preview.speedPattern ?? 'smooth'] }}
+                <template v-if="preview.speedPattern && preview.speedPattern !== 'steady' && preview.speedVariancePct">
+                  · ±{{ preview.speedVariancePct }}%
+                </template>
+              </span>
+            </div>
+            <SpeedChart :series="speeds" :checkpoints="checkpointIdx" :height="148" />
+          </div>
+
           <div v-if="verdict && !verdict.pass && verdict.reasons.length" class="reasons">
           <p class="reasons__title">未通过原因</p>
             <p v-for="(reason, index) in verdict.reasons" :key="index" class="reasons__item">{{ reason }}</p>
@@ -691,13 +924,18 @@ onBeforeUnmount(() => {
 
     <div class="actions">
       <span class="actions__hint">
-        {{ previewAt ? '参数变更后需重新生成轨迹' : '生成轨迹后才能提交' }}
+        {{ speedChanged ? '变速或路线参数已变更，请先点击「生成轨迹」刷新后再提交' : previewAt ? '提交时将直接携带当前生成的变速轨迹与统计数据' : '生成变速轨迹后即可提交' }}
       </span>
+      <UiButton v-if="preview || draftPath.length" variant="ghost" :disabled="generating" @click="clearAllTrack">
+        清空重置
+      </UiButton>
       <UiButton variant="primary" :loading="generating" :disabled="draftPath.length < 2" @click="generate">生成轨迹</UiButton>
-      <UiButton variant="secondary" :disabled="!preview || generating" @click="openSubmit">提交到服务器</UiButton>
+      <UiButton variant="secondary" :disabled="!preview || generating || speedChanged" @click="openSubmit">
+        {{ isDemoMode() ? '模拟提交' : '提交到服务器' }}
+      </UiButton>
     </div>
 
-    <UiModal :open="modalOpen" title="提交到服务器" :width="640" @close="closeModal">
+    <UiModal :open="modalOpen" :title="isDemoMode() ? '模拟提交' : '提交到服务器'" :width="640" @close="closeModal">
       <div class="submit">
         <div class="submit__head">
           <UiStatus :tone="submitTone" :label="submitLabel" />
@@ -724,9 +962,17 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="submitStatus && submitStatus.state !== 'running'" class="submit__verdict">
+          <p v-if="submitStatus.submittedTrack" class="submit__reason">
+            已提交变速数据：{{ speedPatternLabels[submitStatus.submittedTrack.speedPattern] }} ·
+            基准 {{ fmtFixed(submitStatus.submittedTrack.baseSpeed, 2) }} m/s ·
+            实测 {{ fmtFixed(submitStatus.submittedTrack.minSpeed, 2) }}~{{ fmtFixed(submitStatus.submittedTrack.maxSpeed, 2) }} m/s（均值 {{ fmtFixed(submitStatus.submittedTrack.stats.avgSpeed, 2) }} m/s）·
+            {{ fmtDuration(submitStatus.submittedTrack.stats.durationSec) }} ·
+            {{ fmtPace(submitStatus.submittedTrack.stats.paceSecPerKm) }}/km ·
+            {{ fmtInt(submitStatus.submittedTrack.pointCount) }} 个轨迹点
+          </p>
           <UiStatus
             :tone="submitStatus.verdict.pass ? 'success' : 'warning'"
-            :label="submitStatus.verdict.pass ? '服务端判定通过' : '服务端判定待复核'"
+            :label="isDemoMode() ? '模拟提交完成' : submitStatus.verdict.pass ? '服务端判定通过' : '服务端判定待复核'"
           />
           <p v-for="(reason, index) in submitStatus.verdict.reasons" :key="index" class="submit__reason">
             {{ reason }}
@@ -736,7 +982,7 @@ onBeforeUnmount(() => {
 
       <template #footer>
         <UiButton variant="ghost" @click="closeModal">关闭</UiButton>
-        <UiButton v-if="submitError" variant="primary" :loading="submitting" @click="runSubmit">重试</UiButton>
+        <UiButton v-if="submitError" variant="primary" :loading="submitting" :disabled="speedChanged" @click="runSubmit">重试</UiButton>
       </template>
     </UiModal>
   </div>
@@ -759,6 +1005,15 @@ onBeforeUnmount(() => {
   grid-area: map;
 }
 
+.area-map :deep(.card__head) {
+  flex-wrap: wrap;
+}
+
+.area-map :deep(.card__actions) {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
 .area-result {
   grid-area: result;
 }
@@ -773,6 +1028,22 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.speed-panel {
+  padding: 10px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r);
+  background: var(--c-surface-2);
+  gap: 8px;
+}
+
+.field-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--c-border);
 }
 
 .field-head {
@@ -811,6 +1082,39 @@ onBeforeUnmount(() => {
   width: 84px;
   height: 28px;
   text-align: right;
+}
+
+.speed-marks {
+  position: relative;
+  height: 24px;
+  margin-inline: 8px;
+}
+
+.speed-marks button {
+  position: absolute;
+  top: 0;
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  padding: 0 2px;
+  transform: translateX(-50%);
+  border: 0;
+  background: transparent;
+  color: var(--c-text-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.speed-marks button::before {
+  width: 1px;
+  height: 4px;
+  background: currentColor;
+  content: '';
+}
+
+.speed-marks button[aria-pressed="true"] {
+  color: var(--c-primary);
+  font-weight: 600;
 }
 
 .chips {

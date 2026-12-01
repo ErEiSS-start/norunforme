@@ -13,7 +13,7 @@ LOG = sys.argv[5] if len(sys.argv) > 5 else os.path.join(HERE, 'agent.log')
 with open(TRACK, encoding='utf-8') as f:
     raw = json.load(f)
 pts = raw if isinstance(raw, list) else raw.get('points', [])
-track = [[float(p['a']), float(p['o'])] for p in pts]
+track = [[float(p['a']), float(p['o']), float(p.get('s', 3.1))] for p in pts]
 
 logf = open(LOG, 'a', encoding='utf-8')
 def log(*a):

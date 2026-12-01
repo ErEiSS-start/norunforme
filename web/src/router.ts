@@ -56,7 +56,7 @@ router.beforeEach((to) => {
   if (!authed && to.name !== 'login') {
     return { name: 'login', query: to.fullPath !== '/' ? { redirect: to.fullPath } : undefined }
   }
-  if (authed && to.name === 'login') {
+  if (authed && to.name === 'login' && to.query.demo !== 'speed') {
     return { name: 'overview' }
   }
   return true

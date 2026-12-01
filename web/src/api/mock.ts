@@ -20,8 +20,10 @@ import type {
   RecordPage,
   RunRecord,
   SessionPayload,
+  SpeedPattern,
   SubmitCreated,
   SubmitStatus,
+  SubmittedTrackSummary,
   Term,
   TimeCheck,
   TokenScanResult,
@@ -126,19 +128,70 @@ function hashString(s: string): number {
 interface GenOptions {
   targetKm: number
   paceSec: number
+  baseSpeed?: number
+  speedPattern?: SpeedPattern
+  speedVariancePct?: number
+  path?: Array<[number, number]>
   seed: number
   startAt: number
 }
 
 interface GenResult extends TrackBlock {
   startAt: number
+  baseSpeed: number
+  speedPattern: SpeedPattern
+  speedVariancePct: number
+}
+
+function normalizePattern(v: unknown): SpeedPattern {
+  return v === 'intervals' || v === 'steady' ? v : 'smooth'
 }
 
 function generateTrack(opts: GenOptions, school: DemoSchool = currentDemoSchool()): GenResult {
   const targetM = Math.max(0.3, opts.targetKm) * 1000
-  const baseSpeed = 1000 / Math.max(120, opts.paceSec)
+  const targetBaseSpeed = opts.baseSpeed && opts.baseSpeed > 0
+    ? Math.min(5.6, Math.max(1.2, opts.baseSpeed))
+    : 1000 / Math.max(160, opts.paceSec)
+  const pattern = normalizePattern(opts.speedPattern)
+  const variancePct = pattern === 'steady'
+    ? 5
+    : Math.min(45, Math.max(5, Number(opts.speedVariancePct) || 20))
+  const varAmp = variancePct / 100
   const rand = prng(opts.seed)
-  const phase = rand() * Math.PI * 2
+  const ph1 = rand() * Math.PI * 2
+  const ph2 = rand() * Math.PI * 2
+  const cycles = pattern === 'intervals'
+    ? Math.max(3, Math.min(18, Math.round(opts.targetKm * 2)))
+    : Math.max(2, Math.min(12, Math.round(opts.targetKm * 1.4)))
+  const estDuration = Math.max(30, targetM / targetBaseSpeed)
+
+  const drawn = (opts.path || []).filter(
+    (q) => Array.isArray(q) && q.length >= 2 && Number.isFinite(Number(q[0])) && Number.isFinite(Number(q[1])),
+  )
+  const usePath = drawn.length >= 2
+  const segs: Array<{ a: [number, number]; b: [number, number]; d: number; start: number }> = []
+  let pathTotal = 0
+  if (usePath) {
+    for (let i = 1; i < drawn.length; i++) {
+      const d = haversine(drawn[i - 1][0], drawn[i - 1][1], drawn[i][0], drawn[i][1])
+      segs.push({ a: drawn[i - 1], b: drawn[i], d, start: pathTotal })
+      pathTotal += d
+    }
+  }
+  const pathPointAt = (dist: number): [number, number] => {
+    if (pathTotal <= 0) return drawn[0] ?? [school.center.lat, school.center.lng]
+    const loop = pathTotal * 2
+    let d = ((dist % loop) + loop) % loop
+    if (d > pathTotal) d = loop - d
+    for (const g of segs) {
+      if (d <= g.start + g.d) {
+        const t = g.d === 0 ? 0 : (d - g.start) / g.d
+        return [g.a[0] + (g.b[0] - g.a[0]) * t, g.a[1] + (g.b[1] - g.a[1]) * t]
+      }
+    }
+    return drawn[drawn.length - 1]
+  }
+
   const latM = 111320
   const lngM = 111320 * Math.cos((school.center.lat * Math.PI) / 180)
   const aM = school.rx * lngM
@@ -148,29 +201,55 @@ function generateTrack(opts: GenOptions, school: DemoSchool = currentDemoSchool(
   let driftLat = 0
   let driftLng = 0
   let traveled = 0
+  let posM = 0
   let t = 0
   let guard = 0
+  let ou = 0
 
   const points: TrackPointDTO[] = []
   const hit = new Set<string>()
 
-  let prevLat = school.center.lat + school.ry * Math.sin(theta)
-  let prevLng = school.center.lng + school.rx * Math.cos(theta)
+  const firstCoord: [number, number] = usePath
+    ? pathPointAt(0)
+    : [school.center.lat + school.ry * Math.sin(theta), school.center.lng + school.rx * Math.cos(theta)]
+  let prevLat = firstCoord[0]
+  let prevLng = firstCoord[1]
 
   while (traveled < targetM && guard < 40000) {
     guard++
-    const wave =
-      1 +
-      0.045 * Math.sin(t / 26 + phase) +
-      0.022 * Math.sin(t / 9 + phase * 1.7) +
-      (rand() - 0.5) * 0.018
-    const speed = Math.max(0.6, baseSpeed * wave)
+    const u = Math.min(1.5, t / estDuration)
+    ou = 0.88 * ou + (rand() - 0.5) * 0.65
+    let factor = 1
+    if (pattern === 'intervals') {
+      const sq = Math.tanh(2.5 * Math.sin(u * Math.PI * 2 * cycles + ph1)) / Math.tanh(2.5)
+      factor = 1 + varAmp * sq + 0.025 * ou
+    } else if (pattern === 'smooth') {
+      const w = 0.72 * Math.sin(u * Math.PI * 2 * cycles + ph1) +
+        0.28 * Math.sin(u * Math.PI * 2 * cycles * 2.15 + ph2)
+      factor = 1 + varAmp * w + Math.min(0.06, varAmp * 0.2) * ou
+    } else {
+      factor = 1 + 0.045 * Math.sin(u * Math.PI * 2 * 3 + ph1) + 0.02 * ou
+    }
+    const taper = u < 0.025
+      ? 0.92 + 0.08 * (u / 0.025)
+      : u > 0.975 && u <= 1
+        ? 0.92 + 0.08 * ((1 - u) / 0.025)
+        : 1
+    const speed = Math.min(6.3, Math.max(0.65, targetBaseSpeed * factor * taper))
 
     driftLat = driftLat * 0.82 + (rand() - 0.5) * 0.0000125
     driftLng = driftLng * 0.82 + (rand() - 0.5) * 0.0000145
 
-    const lat = round(school.center.lat + school.ry * Math.sin(theta) + driftLat, 6)
-    const lng = round(school.center.lng + school.rx * Math.cos(theta) + driftLng, 6)
+    let baseLat: number
+    let baseLng: number
+    if (usePath && pathTotal >= 20) {
+      ;[baseLat, baseLng] = pathPointAt(posM)
+    } else {
+      baseLat = school.center.lat + school.ry * Math.sin(theta)
+      baseLng = school.center.lng + school.rx * Math.cos(theta)
+    }
+    const lat = round(baseLat + driftLat, 6)
+    const lng = round(baseLng + driftLng, 6)
 
     const stepM = haversine(prevLat, prevLng, lat, lng)
     traveled += stepM
@@ -189,15 +268,17 @@ function generateTrack(opts: GenOptions, school: DemoSchool = currentDemoSchool(
 
     points.push(point)
 
+    const advance = speed * DT
+    posM += advance
     const arcPerRad = Math.sqrt((aM * Math.sin(theta)) ** 2 + (bM * Math.cos(theta)) ** 2)
-    theta += (speed * DT) / Math.max(20, arcPerRad)
+    theta += advance / Math.max(20, arcPerRad)
     t += DT
 
     if (points.length > 12000) break
   }
 
   if (points.length < 2) {
-    points.push({ a: school.center.lat, o: school.center.lng + school.rx, s: round(baseSpeed, 2) })
+    points.push({ a: school.center.lat, o: school.center.lng + school.rx, s: round(targetBaseSpeed, 2) })
   }
 
   const durationSec = Math.max(1, (points.length - 1) * DT)
@@ -225,8 +306,10 @@ function generateTrack(opts: GenOptions, school: DemoSchool = currentDemoSchool(
     distanceKm,
     durationSec,
     paceSecPerKm: distanceKm > 0 ? Math.round(durationSec / distanceKm) : 0,
+    minSpeed: round(safe.speed.min, 2),
     maxSpeed: round(safe.speed.max, 2),
     avgSpeed: durationSec > 0 ? round((distanceKm * 1000) / durationSec, 2) : 0,
+    speedStd: round(safe.speed.std, 2),
     pointCount: points.length,
     noisePct: round(Math.abs(safe.gpsNoisePct), 1),
   }
@@ -313,6 +396,9 @@ function generateTrack(opts: GenOptions, school: DemoSchool = currentDemoSchool(
     stats,
     diagnostics,
     startAt: opts.startAt,
+    baseSpeed: round(targetBaseSpeed, 2),
+    speedPattern: pattern,
+    speedVariancePct: variancePct,
   }
 }
 
@@ -452,13 +538,13 @@ function detailForId(id: string, school: DemoSchool = currentDemoSchool()): Reco
   }
 }
 
-const submissions = new Map<string, { createdAt: number; verdict: Verdict }>()
+const submissions = new Map<string, { createdAt: number; submittedTrack?: SubmittedTrackSummary }>()
 
 const SUBMIT_STEPS: Array<{ step: string; label: string; ms: number; detail: string }> = [
   { step: 'session', label: '校验会话', ms: 42, detail: 'token / uid 有效，服务端返回 200' },
-  { step: 'upload', label: '上传轨迹文件', ms: 268, detail: '轨迹已加密上传，OSS 返回 204' },
+  { step: 'upload', label: '上传轨迹文件', ms: 268, detail: '变速轨迹已加密上传，OSS 返回 204' },
   { step: 'before', label: '开始跑步', ms: 312, detail: 'beforeRunV260 返回当前跑区与规则' },
-  { step: 'points', label: '逐点注入轨迹', ms: 1240, detail: '按采样间隔上报全部轨迹点' },
+  { step: 'points', label: '逐点注入轨迹', ms: 1240, detail: '按采样间隔上报全部变速轨迹点' },
   { step: 'end', label: '结束跑步', ms: 286, detail: 'endRun 返回记录 ID' },
   { step: 'verify', label: '回查记录', ms: 174, detail: '记录已入库，当前状态：待审核' },
 ]
@@ -468,7 +554,6 @@ function submitStatusOf(id: string): SubmitStatus {
   const job = submissions.get(id)
   const createdAt = job?.createdAt ?? Date.now()
   const elapsed = Date.now() - createdAt
-  const verdict: Verdict = job?.verdict ?? { pass: true, reasons: [] }
 
   let cursor = 0
   let done = 0
@@ -477,6 +562,7 @@ function submitStatusOf(id: string): SubmitStatus {
     if (elapsed >= cursor) done++
   }
   const finished = done >= SUBMIT_STEPS.length
+  const st = job?.submittedTrack
 
   return {
     state: finished ? 'done' : 'running',
@@ -484,10 +570,15 @@ function submitStatusOf(id: string): SubmitStatus {
       step: s.step,
       label: s.label,
       state: 'ok' as const,
-      detail: i === SUBMIT_STEPS.length - 1 && !finished ? '等待响应…' : s.detail,
+      detail: i === SUBMIT_STEPS.length - 1 && !finished
+        ? '等待响应…'
+        : s.step === 'upload' && st
+          ? `变速轨迹已加密上传（${st.pointCount} 点 · 速度 ${st.minSpeed}~${st.maxSpeed} m/s），OSS 返回 204`
+          : s.detail,
       ms: s.ms,
     })),
-    verdict,
+    verdict: { pass: true, reasons: [] },
+    submittedTrack: finished ? job?.submittedTrack : undefined,
   }
 }
 
@@ -698,14 +789,24 @@ const routes: Array<{ method: string; pattern: RegExp; handler: Handler }> = [
       const body = ctx.body as Partial<PreviewRequest>
       const school = schoolOf(ctx)
       const targetKm = Math.min(10, Math.max(1.5, Number(body.targetKm) || 3))
-      const paceSec = Math.min(540, Math.max(180, Number(body.paceSec) || 330))
+      const baseSpeed = body.baseSpeed && Number(body.baseSpeed) > 0
+        ? Math.min(5.6, Math.max(1.2, Number(body.baseSpeed)))
+        : undefined
+      const paceSec = baseSpeed
+        ? Math.round(1000 / baseSpeed)
+        : Math.min(900, Math.max(160, Number(body.paceSec) || 330))
+      const speedPattern = normalizePattern(body.speedPattern)
+      const speedVariancePct = Math.min(45, Math.max(5, Number(body.speedVariancePct) || 20))
       const seed =
         body.seed === null || body.seed === undefined
           ? Math.floor(Math.random() * 900000) + 100000
           : Number(body.seed) || 1
       const startMs = body.startAt ? new Date(String(body.startAt)).getTime() : Date.now()
       const startAt = Number.isFinite(startMs) ? startMs : Date.now()
-      const track = generateTrack({ targetKm, paceSec, seed, startAt }, school)
+      const track = generateTrack(
+        { targetKm, paceSec, baseSpeed, speedPattern, speedVariancePct, path: body.path, seed, startAt },
+        school,
+      )
       const timeCheck = mockTimeCheck(startAt, track.stats.durationSec, body.startMode === 'at' ? 'at' : 'now')
       const resp: PreviewResponse = {
         points: track.points,
@@ -713,6 +814,9 @@ const routes: Array<{ method: string; pattern: RegExp; handler: Handler }> = [
         stats: track.stats,
         diagnostics: track.diagnostics,
         verdict: buildVerdict(track.diagnostics),
+        baseSpeed: track.baseSpeed,
+        speedPattern: track.speedPattern,
+        speedVariancePct: track.speedVariancePct,
         timeCheck,
       }
       return clone<PreviewResponse>(resp)
@@ -721,11 +825,13 @@ const routes: Array<{ method: string; pattern: RegExp; handler: Handler }> = [
   {
     method: 'POST',
     pattern: /^\/api\/submit$/,
-    handler: () => {
-      const submitId = `sub_${Date.now().toString(36)}`
+    handler: ({ body }) => {
+      const createdAt = Date.now()
+      const submitId = `sub_${createdAt.toString(36)}_${submissions.size.toString(36)}`
+      const submitted = body.submittedTrack as SubmittedTrackSummary | undefined
       submissions.set(submitId, {
-        createdAt: Date.now(),
-        verdict: { pass: true, reasons: [] },
+        createdAt,
+        submittedTrack: submitted ? clone(submitted) : undefined,
       })
       return clone<SubmitCreated>({ submitId })
     },

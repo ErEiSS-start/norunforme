@@ -16,6 +16,7 @@ import type {
   SessionPayload,
   SubmitCreated,
   SubmitStatus,
+  SubmittedTrackSummary,
   Term,
   TokenScanResult,
   TrackPointDTO,
@@ -123,6 +124,7 @@ export interface SubmitBody {
   points: TrackPointDTO[]
   checkpoints: TrackCheckpoint[]
   meta: Record<string, unknown>
+  submittedTrack?: SubmittedTrackSummary
 }
 
 export function submitTrack(body: SubmitBody): Promise<ApiResult<SubmitCreated>> {

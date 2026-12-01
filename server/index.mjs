@@ -14,7 +14,7 @@ import { SEAL_DIGEST, SEAL_TOKEN, sealMatches } from './lib/attest-seal.mjs'
 import { analyzeStats, diagnose, verdictOf, meters } from './lib/sim.mjs'
 import { clockOf, planTiming, resolveStart } from './lib/timing.mjs'
 import { simulateAlong, weaveCheckpoints } from './lib/pathsim.mjs'
-import { buildRunTrack } from './lib/runtrack.mjs'
+import { buildRunTrack, normalizeSpeedPattern } from './lib/runtrack.mjs'
 import { createJob, jobs } from './lib/submit.mjs'
 import * as device from './lib/device.mjs'
 import { resolveRunZone, isVersionGate } from './lib/zone.mjs'
@@ -94,12 +94,13 @@ function serveStatic (req, res, pathname) {
   p = decodeURIComponent(p.split('?')[0].split('#')[0])
   if (p.includes('..')) return fail(res, 'BAD_PATH', '非法路径', null, 400)
 
-  const rel = DIST_KEY + p
+  let rel = DIST_KEY + p
   let buf = readAsset(rel)
   let ext = path.extname(p)
 
   if (!buf) {
-    buf = readAsset(DIST_KEY + '/index.html')
+    rel = DIST_KEY + '/index.html'
+    buf = readAsset(rel)
     ext = '.html'
   }
   if (!buf) {
@@ -728,9 +729,24 @@ const server = http.createServer(async (req, res) => {
       }
       if (zone.zoneId) store.save({ zone_id: zone.zoneId, run_zone_id: zone.zoneId })
       const cps = zone.points
-      const rules = { minDistanceKm: 1.5, maxDistanceKm: 10, minPaceSec: 540, maxPaceSec: 180, pointNumOnline: 2 }
+      const tr = (zr?.dec?.time_rule_arr && zr.dec.time_rule_arr[0]) || {}
+      const rules = {
+        minDistanceKm: num(tr.min_distance, 1.5),
+        maxDistanceKm: num(tr.max_distance, 10),
+        minPaceSec: num(tr.min_pace, 540),
+        maxPaceSec: num(tr.max_pace, 180),
+        pointNumOnline: num(tr.point_num_online ?? tr.min_log_num, 2),
+      }
       const targetKm = Math.min(10, Math.max(1.5, num(b.targetKm, 2)))
-      const paceSec = Math.min(540, Math.max(180, num(b.paceSec, 330)))
+      const rawBaseSpeed = num(b.baseSpeed, 0)
+      const paceSec = rawBaseSpeed > 0
+        ? Math.min(900, Math.max(160, Math.round(1000 / Math.min(5.6, Math.max(1.2, rawBaseSpeed)))))
+        : Math.min(900, Math.max(160, num(b.paceSec, 330)))
+      const effectiveSpeed = rawBaseSpeed > 0
+        ? Math.min(5.6, Math.max(1.2, rawBaseSpeed))
+        : Math.round((1000 / paceSec) * 100) / 100
+      const speedPattern = normalizeSpeedPattern(b.speedPattern)
+      const speedVariancePct = Math.min(45, Math.max(5, num(b.speedVariancePct, 20)))
       const nowSec = Math.floor(Date.now() / 1000)
 
       const radius = Math.min(200, Math.max(5, num(b.radius, 25)))
@@ -748,7 +764,9 @@ const server = http.createServer(async (req, res) => {
         checkpoints: cps,
         mustHit: wantIds,
         targetKm,
-        speed: Math.round((1000 / paceSec) * 100) / 100,
+        speed: effectiveSpeed,
+        speedPattern,
+        speedVariancePct,
         intervalMs: 1800,
         noisePct,
         dwellFrames: 6,
@@ -816,6 +834,9 @@ const server = http.createServer(async (req, res) => {
         points: built.frames,
         checkpoints: trackCps,
         stats,
+        baseSpeed: built.baseSpeed,
+        speedPattern: built.speedPattern,
+        speedVariancePct: built.speedVariancePct,
         timeCheck,
         diagnostics,
         verdict,

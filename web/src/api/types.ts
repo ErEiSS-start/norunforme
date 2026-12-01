@@ -159,8 +159,10 @@ export interface TrackStats {
   distanceKm: number
   durationSec: number
   paceSecPerKm: number
+  minSpeed?: number
   maxSpeed: number
   avgSpeed: number
+  speedStd?: number
   pointCount: number
   noisePct: number
 }
@@ -238,9 +240,14 @@ export interface ZonePayload {
   checkpoints: ZoneCheckpoint[]
 }
 
+export type SpeedPattern = 'steady' | 'smooth' | 'intervals'
+
 export interface PreviewRequest {
   targetKm: number
   paceSec: number
+  baseSpeed?: number
+  speedPattern?: SpeedPattern
+  speedVariancePct?: number
   seed: number | null
   startAt: string
   startMode?: 'now' | 'at'
@@ -264,6 +271,9 @@ export interface TimeCheck {
 
 export interface PreviewResponse extends TrackBlock {
   verdict: Verdict
+  baseSpeed?: number
+  speedPattern?: SpeedPattern
+  speedVariancePct?: number
   timeCheck?: TimeCheck
   mode?: 'manual'
   pinned?: Array<{ id: string; idx: number; geoDist: number }>
@@ -287,10 +297,21 @@ export interface SubmitStep {
   ms: number
 }
 
+export interface SubmittedTrackSummary {
+  speedPattern: SpeedPattern
+  baseSpeed: number
+  speedVariancePct: number
+  minSpeed: number
+  maxSpeed: number
+  stats: TrackStats
+  pointCount: number
+}
+
 export interface SubmitStatus {
   state: 'running' | 'done' | 'failed'
   steps: SubmitStep[]
   verdict: Verdict
+  submittedTrack?: SubmittedTrackSummary | null
 }
 
 export interface SubmitCreated {

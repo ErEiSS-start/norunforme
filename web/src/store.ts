@@ -5,6 +5,7 @@ import type {
   DiagnosticItem,
   Profile,
   SessionMeta,
+  SpeedPattern,
   TrackCheckpoint,
   TrackPointDTO,
   TrackStats,
@@ -25,10 +26,17 @@ export interface PreviewCache {
   stats: TrackStats
   diagnostics: DiagnosticItem[]
   verdict: Verdict
+  baseSpeed?: number
+  speedPattern?: SpeedPattern
+  speedVariancePct?: number
   createdAt: number
   params: {
     targetKm: number
     paceSec: number
+    baseSpeed?: number
+    speedPattern?: SpeedPattern
+    speedVariancePct?: number
+    path?: Array<[number, number]>
     seed: number | null
     startAt: string
     startMode?: 'now' | 'at'

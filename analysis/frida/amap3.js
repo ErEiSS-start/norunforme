@@ -61,7 +61,7 @@ Java.performNow(function () {
         return this.getLongitude()
       }
       AL.getSpeed.implementation = function () {
-        try { if (idx() >= 0) return 3.1 } catch (e) {}
+        try { const i = idx(); if (i >= 0) return TRACK[i].length > 2 ? TRACK[i][2] : 3.1 } catch (e) {}
         return this.getSpeed()
       }
       out.amap = true

@@ -122,7 +122,9 @@ export function analyzeTrack(
 
   const dt = duration > 0 && n > 1 ? duration / (n - 1) : 1
   const accs: number[] = []
-  for (let i = 1; i < n; i++) accs.push(Math.abs(speeds[i] - speeds[i - 1]) / dt)
+  for (let i = 1; i < n; i++) {
+    accs.push(Math.abs(speeds[i] - speeds[i - 1]) / dt)
+  }
   const maxAcc = Math.max(...accs)
 
   const stopped = speeds.filter((s) => s < 0.3).length / n
