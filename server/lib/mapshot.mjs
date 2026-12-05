@@ -306,10 +306,21 @@ function drawPinBadge (rgba, width, height, cx, cy, outerR, fillR, fillG, fillB)
   drawCircle(rgba, width, height, cx, cy, Math.max(2.0, outerR * 0.35), 255, 255, 255, 0.96)
 }
 
+const TILE_CACHE = new Map()
+const MAX_TILE_CACHE = 160
+const TILE_TTL_MS = 6 * 3600 * 1000
+
 async function fetchTile (tx, ty, z) {
   const maxTile = (1 << z) - 1
   if (ty < 0 || ty > maxTile) return null
   const wrappedX = ((tx % (1 << z)) + (1 << z)) % (1 << z)
+  const cacheKey = `${z}/${wrappedX}/${ty}`
+  const cached = TILE_CACHE.get(cacheKey)
+  if (cached && Date.now() - cached.at < TILE_TTL_MS) {
+    TILE_CACHE.delete(cacheKey)
+    TILE_CACHE.set(cacheKey, cached)
+    return cached.tile
+  }
   const sub = ((wrappedX + ty) % 4) + 1
   const url = `https://webrd0${sub}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=${wrappedX}&y=${ty}&z=${z}`
   try {
@@ -321,7 +332,15 @@ async function fetchTile (tx, ty, z) {
     })
     if (!res.ok) return null
     const buf = Buffer.from(await res.arrayBuffer())
-    return decodePng(buf)
+    const decoded = decodePng(buf)
+    if (decoded) {
+      if (TILE_CACHE.size >= MAX_TILE_CACHE) {
+        const oldestKey = TILE_CACHE.keys().next().value
+        if (oldestKey !== undefined) TILE_CACHE.delete(oldestKey)
+      }
+      TILE_CACHE.set(cacheKey, { tile: decoded, at: Date.now() })
+    }
+    return decoded
   } catch {
     return null
   }
@@ -446,4 +465,20 @@ export async function renderMapThumbnail ({ points = [], checkpoints = [], width
     tilesOk,
     tilesTotal: jobs.length,
   }
+}
+
+export function parseCustomImage (dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string') return null
+  const m = /^data:image\/(png|jpe?g);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim())
+  if (!m) return null
+  const rawSubtype = m[1].toLowerCase()
+  const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64')
+  if (!buf.length || buf.length > 12 * 1024 * 1024) return null
+
+  const isPng = buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG)
+  const isJpg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
+  if (isPng) return { buffer: buf, mime: 'image/png', ext: 'png' }
+  if (isJpg) return { buffer: buf, mime: 'image/jpeg', ext: 'jpg' }
+  if (rawSubtype === 'png' || rawSubtype === 'jpg' || rawSubtype === 'jpeg') return null
+  return null
 }

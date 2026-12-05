@@ -1,15 +1,36 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { errorHint, errorText, fetchSubmit, fetchZone, previewTrack, submitTrack } from '../api'
+import {
+  errorHint,
+  errorText,
+  fetchRecords,
+  fetchSubmit,
+  fetchTerms,
+  fetchZone,
+  previewThumbnail,
+  previewTrack,
+  submitTrack,
+} from '../api'
 import type {
+  ImageMode,
   PreviewRequest,
   PreviewResponse,
   SpeedPattern,
+  StepMode,
   SubmitStatus,
+  ThumbnailPreviewResponse,
   TrackCheckpoint,
   ZoneCheckpoint,
+  ZoneRules,
 } from '../api/types'
+import {
+  CLASSIC_LUCKY_PRESETS,
+  buildStepPlan,
+  rollLuckySteps,
+  speedToCadenceSpm,
+  stealthLuckyPresetsOf,
+} from '../lib/steps'
 import {
   fmtDuration,
   fmtFixed,
@@ -17,15 +38,29 @@ import {
   fmtKm,
   fmtPace,
   fmtPct,
+  fmtWindowValue,
   paceToInput,
   parsePace,
+  toDate,
 } from '../lib/format'
+import {
+  buildAutoCheckpointLoop,
+  consumePendingRoute,
+  deleteSavedRoute,
+  loadLastDraftPath,
+  loadSavedRoutes,
+  measurePathKm,
+  saveLastDraftPath,
+  saveRouteTemplate,
+  type SavedRoute,
+} from '../lib/routes'
 import { setPreviewCache, isDemoMode, store } from '../store'
 import { demoSchoolByKey } from '../lib/demo'
 import { toast } from '../lib/toast'
 import DiagList from '../components/DiagList.vue'
 import DemoSchoolSwitch from '../components/DemoSchoolSwitch.vue'
 import SpeedChart from '../components/SpeedChart.vue'
+import StepChart from '../components/StepChart.vue'
 import TrackMap from '../components/TrackMap.vue'
 import UiButton from '../components/ui/UiButton.vue'
 import UiCard from '../components/ui/UiCard.vue'
@@ -48,6 +83,32 @@ function toLocalTs(text: string): number {
   return Math.floor(new Date(
     Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(se || 0),
   ).getTime() / 1000)
+}
+
+function parseClockMinutes(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null
+  if (typeof v === 'string') {
+    const s = v.trim()
+    if (!s || s === '0') return null
+    const colon = /^(\d{1,2}):(\d{2})/.exec(s)
+    if (colon) {
+      const h = Number(colon[1]); const m = Number(colon[2])
+      return h >= 0 && h < 24 && m >= 0 && m < 60 ? h * 60 + m : null
+    }
+    if (/^\d{3,4}$/.test(s)) {
+      const h = Number(s.slice(0, s.length - 2))
+      const m = Number(s.slice(-2))
+      return h >= 0 && h < 24 && m >= 0 && m < 60 ? h * 60 + m : null
+    }
+  }
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return null
+  if (n < 24) return Math.round(n) * 60
+  if (n >= 100 && n < 2400) {
+    const h = Math.floor(n / 100); const m = n % 100
+    return h < 24 && m < 60 ? h * 60 + m : null
+  }
+  return null
 }
 
 function toLocalInputSec(date: Date): string {
@@ -99,10 +160,149 @@ const paceText = ref(paceToInput(paceSec.value))
 const baseSpeed = ref<number>(defaults.baseSpeed)
 const speedPattern = ref<SpeedPattern>(defaults.speedPattern)
 const speedVariancePct = ref<number>(defaults.speedVariancePct)
+const stepMode = ref<StepMode>('auto')
+const customSteps = ref<number>(5200)
+const cadenceOffset = ref<number>(0)
 const seedInput = ref('')
 const radius = ref<number>(defaults.radius)
 const noisePct = ref<number>(defaults.noisePct)
 const startAt = ref(toLocalInputSec(new Date()))
+
+interface UploadedImageInfo {
+  dataUrl: string
+  name: string
+  bytes: number
+  width: number
+  height: number
+}
+
+const imageMode = ref<ImageMode>('auto')
+const autoThumb = ref<ThumbnailPreviewResponse | null>(null)
+const autoThumbLoading = ref(false)
+const customThumb = ref<UploadedImageInfo | null>(null)
+const customRecordPhoto = ref<UploadedImageInfo | null>(null)
+const thumbInputRef = ref<HTMLInputElement | null>(null)
+const recordPhotoInputRef = ref<HTMLInputElement | null>(null)
+const thumbDragging = ref(false)
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('读取图片文件失败'))
+    reader.readAsDataURL(file)
+  })
+}
+
+function loadHtmlImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error('无法解析该图片文件'))
+    img.src = src
+  })
+}
+
+async function normalizeImageFile(file: File): Promise<UploadedImageInfo> {
+  if (!file.type.startsWith('image/') && !/\.(png|jpe?g|webp|bmp)$/i.test(file.name)) {
+    throw new Error('请选择 PNG、JPG 或 WebP 格式的图片')
+  }
+  if (file.size > 15 * 1024 * 1024) {
+    throw new Error('图片体积超过 15 MB，请压缩后再试')
+  }
+  const rawUrl = await readFileAsDataUrl(file)
+  const img = await loadHtmlImage(rawUrl)
+  const w0 = img.naturalWidth || img.width || 420
+  const h0 = img.naturalHeight || img.height || 420
+  const isDirectOk =
+    /^data:image\/(png|jpe?g);base64,/i.test(rawUrl) &&
+    w0 <= 1920 &&
+    h0 <= 1920 &&
+    file.size <= 5 * 1024 * 1024
+
+  if (isDirectOk) {
+    return { dataUrl: rawUrl, name: file.name, bytes: file.size, width: w0, height: h0 }
+  }
+
+  const maxSide = 1440
+  const scale = Math.min(1, maxSide / Math.max(w0, h0))
+  const w = Math.max(1, Math.round(w0 * scale))
+  const h = Math.max(1, Math.round(h0 * scale))
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('浏览器不支持 Canvas 图片转换')
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, w, h)
+  ctx.drawImage(img, 0, 0, w, h)
+  const useJpg = file.type === 'image/jpeg' || /\.jpe?g$/i.test(file.name) || file.size > 2 * 1024 * 1024
+  const outUrl = useJpg ? canvas.toDataURL('image/jpeg', 0.92) : canvas.toDataURL('image/png')
+  const approxBytes = Math.round(((outUrl.split(',')[1] || '').length * 3) / 4)
+  return { dataUrl: outUrl, name: file.name, bytes: approxBytes, width: w, height: h }
+}
+
+async function handleThumbFile(file: File | null | undefined): Promise<void> {
+  if (!file) return
+  try {
+    customThumb.value = await normalizeImageFile(file)
+    imageMode.value = 'custom'
+    toast(`已载入自定义缩略图：${file.name}`, 'success')
+  } catch (e) {
+    toast(errorText(e), 'danger')
+  }
+}
+
+function onThumbInputChange(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  void handleThumbFile(file)
+  input.value = ''
+}
+
+function onThumbDrop(event: DragEvent): void {
+  thumbDragging.value = false
+  const file = event.dataTransfer?.files?.[0]
+  void handleThumbFile(file)
+}
+
+async function onRecordPhotoChange(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    customRecordPhoto.value = await normalizeImageFile(file)
+    toast(`已添加运动照片：${file.name}`, 'success')
+  } catch (e) {
+    toast(errorText(e), 'danger')
+  }
+}
+
+async function loadAutoThumbPreview(): Promise<void> {
+  if (!preview.value || autoThumbLoading.value) return
+  autoThumbLoading.value = true
+  try {
+    const res = await previewThumbnail({
+      points: preview.value.points,
+      checkpoints: preview.value.checkpoints,
+      width: 420,
+      height: 420,
+    })
+    autoThumb.value = res.data
+  } catch (e) {
+    toast(`缩略图预览失败：${errorText(e)}`, 'danger')
+  } finally {
+    autoThumbLoading.value = false
+  }
+}
+
+function downloadDataUrl(dataUrl: string, filename: string): void {
+  const a = document.createElement('a')
+  a.href = dataUrl
+  a.download = filename
+  a.click()
+}
 
 const startMode = ref<'now' | 'at'>('now')
 
@@ -149,25 +349,128 @@ const draftPath = ref<Array<[number, number]>>([])
 const drawMode = ref(false)
 const mapRef = ref<{ undo: () => void; closeLoop: () => void; clearDraft: () => void; fitAll: () => void } | null>(null)
 
+const zoneId = ref('')
+const zoneRules = ref<ZoneRules | null>(null)
 const zoneCheckpoints = ref<ZoneCheckpoint[]>([])
 const selectedIds = ref<string[]>([])
+const checkpointsCustom = ref(false)
+const savedRoutes = ref<SavedRoute[]>([])
+const savingRoute = ref(false)
+const routeNameInput = ref('')
+const advancedOpen = ref(false)
+const todayValidDone = ref(false)
 
-async function loadZone(): Promise<void> {
+async function checkTodayDone(): Promise<void> {
+  try {
+    const termsRes = await fetchTerms()
+    const tid = termsRes.data?.[0]?.term_id ?? ''
+    const recRes = await fetchRecords(tid, 1, 6)
+    const now = new Date()
+    const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`
+    todayValidDone.value = (recRes.data.list ?? []).some((r) => {
+      if (Number(r.record_status) !== 1) return false
+      const d = toDate(r.start_time)
+      return Boolean(d && `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}` === todayKey)
+    })
+  } catch {
+  }
+}
+
+async function loadZone(forceSelectAll = false): Promise<void> {
   try {
     const result = await fetchZone()
-    zoneCheckpoints.value = result.data.checkpoints ?? []
+    zoneId.value = result.data.zone?.id ?? ''
+    zoneRules.value = result.data.rules ?? null
+    const list = result.data.checkpoints ?? []
+    zoneCheckpoints.value = list
+    if (forceSelectAll || !checkpointsCustom.value) {
+      selectedIds.value = list.map((c) => c.id)
+    }
+    savedRoutes.value = loadSavedRoutes(zoneId.value)
+    if (draftPath.value.length < 2) {
+      const last = loadLastDraftPath(zoneId.value)
+      if (last.length >= 2) {
+        draftPath.value = last
+        setTimeout(() => mapRef.value?.fitAll(), 80)
+      }
+    }
   } catch {
+    zoneId.value = ''
+    zoneRules.value = null
     zoneCheckpoints.value = []
   }
 }
 
+function handleAutoRoute(silent = false): boolean {
+  const pickedCps = selectedIds.value.length
+    ? zoneCheckpoints.value.filter((c) => selectedIds.value.includes(c.id))
+    : zoneCheckpoints.value
+  const pool = pickedCps.length ? pickedCps : zoneCheckpoints.value
+  const loop = buildAutoCheckpointLoop(pool, Math.floor(Math.random() * 900000) + 1000)
+  if (loop.length < 2) {
+    if (!silent) toast('当前跑区暂无可用打卡点，请在地图上点击绘制路线', 'warning')
+    return false
+  }
+  draftPath.value = loop
+  setTimeout(() => mapRef.value?.fitAll(), 60)
+  if (!silent) toast(`已按 ${pool.length} 个打卡点规划校园闭合环线`, 'success')
+  return true
+}
+
+function startSaveRoute(): void {
+  if (draftPath.value.length < 2) {
+    toast('请先绘制或生成路线后再收藏', 'warning')
+    return
+  }
+  routeNameInput.value = `校园环线 ${measurePathKm(draftPath.value).toFixed(2)}km`
+  savingRoute.value = true
+}
+
+function confirmSaveRoute(): void {
+  if (draftPath.value.length < 2) {
+    savingRoute.value = false
+    return
+  }
+  savedRoutes.value = saveRouteTemplate(routeNameInput.value, draftPath.value, zoneId.value)
+  savingRoute.value = false
+  routeNameInput.value = ''
+  toast('已收藏为常用路线', 'success')
+}
+
+function applySavedRoute(route: SavedRoute): void {
+  if (!route.path || route.path.length < 2) return
+  draftPath.value = route.path.map((p) => [Number(p[0]), Number(p[1])] as [number, number])
+  setTimeout(() => mapRef.value?.fitAll(), 60)
+  toast(`已载入路线「${route.name}」`, 'info')
+}
+
+function removeSavedRoute(id: string): void {
+  savedRoutes.value = deleteSavedRoute(id, zoneId.value)
+  toast('已删除收藏路线', 'info')
+}
+
+watch(
+  draftPath,
+  (val) => {
+    if (val.length >= 2) saveLastDraftPath(zoneId.value, val)
+  },
+  { deep: true },
+)
+
 function toggleCheckpoint(id: string): void {
+  checkpointsCustom.value = true
   const idx = selectedIds.value.indexOf(id)
   if (idx >= 0) selectedIds.value.splice(idx, 1)
   else selectedIds.value.push(id)
 }
 
+function selectAllCheckpoints(): void {
+  checkpointsCustom.value = true
+  selectedIds.value = zoneCheckpoints.value.map((c) => c.id)
+}
+
 function clearCheckpointPick(): void {
+  checkpointsCustom.value = true
   selectedIds.value = []
 }
 
@@ -182,6 +485,7 @@ function clearPath(): void {
 
 function clearPreview(): void {
   preview.value = null
+  autoThumb.value = null
   generatedParams.value = null
   previewAt.value = 0
   timeHintStale.value = false
@@ -199,6 +503,12 @@ function clearAllTrack(): void {
 function resetSimulation(): void {
   clearPath()
   clearPreview()
+  imageMode.value = 'auto'
+  customThumb.value = null
+  customRecordPhoto.value = null
+  stepMode.value = 'auto'
+  customSteps.value = 5200
+  cadenceOffset.value = 0
   targetKm.value = defaults.targetKm
   setSpeed(defaults.baseSpeed)
   speedPattern.value = defaults.speedPattern
@@ -206,21 +516,23 @@ function resetSimulation(): void {
   seedInput.value = ''
   radius.value = defaults.radius
   noisePct.value = defaults.noisePct
-  selectedIds.value = []
+  checkpointsCustom.value = false
+  selectedIds.value = zoneCheckpoints.value.map((c) => c.id)
   setStartOffset(0)
-  toast('已清空路线与轨迹，并恢复默认参数', 'info')
+  toast('已清空路线与轨迹，并恢复默认参数（打卡点已默认全选）', 'info')
 }
 
 function onDemoSchoolChange(): void {
   const school = demoSchoolByKey(store.demoSchool)
   preview.value = null
   setPreviewCache(null)
+  checkpointsCustom.value = false
   selectedIds.value = []
   draftPath.value = []
   generateError.value = ''
   generateHint.value = ''
   mapRef.value?.clearDraft()
-  void loadZone()
+  void loadZone(true)
   toast(`已切换到 ${school.name}，重新绘制路线后会按该校跑区生成轨迹`, 'info')
 }
 
@@ -268,6 +580,60 @@ function randomSeed(): void {
   seedInput.value = String(Math.floor(Math.random() * 900000) + 100000)
 }
 
+const activeSeed = computed<number | null>(() => {
+  if (seedInput.value.trim() !== '') return Number(seedInput.value)
+  return preview.value?.seed ?? null
+})
+
+const naturalStepsEstimate = computed(() => {
+  if (preview.value) {
+    const autoPlan = buildStepPlan({
+      points: preview.value.points,
+      usedTime: preview.value.stats.durationSec,
+      distanceKm: preview.value.stats.distanceKm,
+      stepMode: 'auto',
+      cadenceOffset: cadenceOffset.value,
+      seed: activeSeed.value,
+    })
+    return autoPlan.stepNum
+  }
+  const estSec = Math.max(60, Math.round((Number(targetKm.value || 3) * 1000) / Math.max(1.2, baseSpeed.value)))
+  const spm = Math.max(95, speedToCadenceSpm(baseSpeed.value) + cadenceOffset.value)
+  return Math.round((estSec * spm) / 60)
+})
+
+const liveStepPlan = computed(() => {
+  if (!preview.value) return null
+  return buildStepPlan({
+    points: preview.value.points,
+    usedTime: preview.value.stats.durationSec,
+    distanceKm: preview.value.stats.distanceKm,
+    stepMode: stepMode.value,
+    customSteps: customSteps.value,
+    cadenceOffset: cadenceOffset.value,
+    seed: activeSeed.value,
+  })
+})
+
+const stealthLuckyList = computed(() => stealthLuckyPresetsOf(naturalStepsEstimate.value, 5))
+
+function pickLuckySteps(steps: number, tag?: string): void {
+  stepMode.value = 'custom'
+  customSteps.value = clamp(Math.round(steps), 0, 99999)
+  if (tag) toast(`已选步数 ${customSteps.value}（${tag}）`, 'info')
+}
+
+function handleRollLucky(): void {
+  const picked = rollLuckySteps(naturalStepsEstimate.value, customSteps.value)
+  pickLuckySteps(picked.steps, picked.tag)
+}
+
+function cadenceStyleLabel(offset: number): string {
+  if (offset <= -10) return '大步慢频'
+  if (offset >= 10) return '小步高频'
+  return '标准步频'
+}
+
 const preview = ref<PreviewResponse | null>(null)
 const generatedParams = ref<{
   targetKm: number
@@ -276,7 +642,54 @@ const generatedParams = ref<{
   speedVariancePct: number
   noisePct: number
   radius: number
+  selectedSig: string
 } | null>(null)
+
+const currentSelectedSig = computed(() => [...selectedIds.value].sort().join(','))
+
+const timingWarning = computed<string>(() => {
+  const usedSec =
+    preview.value?.stats.durationSec ??
+    Math.max(60, Math.round((Number(targetKm.value || 3) * 1000) / Math.max(1.2, baseSpeed.value)))
+  const slack = 115
+  const nowSec = Math.floor(Date.now() / 1000)
+  let startTs = 0
+  let endTs = 0
+  if (startMode.value === 'now') {
+    endTs = nowSec
+    startTs = endTs - usedSec - slack
+  } else {
+    const parsed = toLocalTs(startAt.value)
+    if (!Number.isFinite(parsed)) return ''
+    startTs = parsed
+    endTs = startTs + usedSec + slack
+  }
+  const dayKey = (ts: number) => {
+    const d = new Date(ts * 1000)
+    return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+  }
+  if (dayKey(startTs) !== dayKey(nowSec) || dayKey(endTs) !== dayKey(nowSec)) {
+    return '预计开跑或停表时刻不在今天（跨零点或非当日），服务端会判「跑步记录当天内上传才有效」而作废，请调整开始时间。'
+  }
+  if (endTs > nowSec + 180) {
+    return '预计停表时刻晚于当前时间，超前提交可能被服务端拒绝或判异常。'
+  }
+  const r = zoneRules.value
+  if (r?.isCheckTime) {
+    const openMin = parseClockMinutes(r.runStartTime)
+    const closeMin = parseClockMinutes(r.runEndTime)
+    if (openMin !== null && closeMin !== null && closeMin > openMin) {
+      const sd = new Date(startTs * 1000)
+      const ed = new Date(endTs * 1000)
+      const sMin = sd.getHours() * 60 + sd.getMinutes()
+      const eMin = ed.getHours() * 60 + ed.getMinutes()
+      if (sMin < openMin || eMin > closeMin) {
+        return `预计跑步时段超出跑区开放时间窗（${fmtWindowValue(r.runStartTime)} ~ ${fmtWindowValue(r.runEndTime)}），可能不计入有效成绩。`
+      }
+    }
+  }
+  return ''
+})
 
 const speedChanged = computed(() => {
   if (!preview.value || !generatedParams.value) return false
@@ -287,7 +700,8 @@ const speedChanged = computed(() => {
     (speedPattern.value !== 'steady' && speedVariancePct.value !== g.speedVariancePct) ||
     Math.abs(Number(targetKm.value) - g.targetKm) > 0.01 ||
     noisePct.value !== g.noisePct ||
-    radius.value !== g.radius
+    radius.value !== g.radius ||
+    currentSelectedSig.value !== g.selectedSig
   )
 })
 const generating = ref(false)
@@ -335,8 +749,8 @@ const statItems = computed(() => {
   const passed = (preview.value?.diagnostics ?? []).filter((item) => item.level === 'pass').length
   const diagTotal = preview.value?.diagnostics.length ?? 0
   const distance = Number(stats?.distanceKm ?? 0)
-  const duration = Number(stats?.durationSec ?? 0)
   const minS = stats?.minSpeed ?? (speeds.value.length ? Math.min(...speeds.value) : undefined)
+  const sp = liveStepPlan.value
   return [
     { label: '实测距离', value: fmtKm(stats?.distanceKm), unit: 'km' },
     { label: '里程偏差', value: signedKm(distance - Number(targetKm.value)), unit: 'km' },
@@ -348,8 +762,8 @@ const statItems = computed(() => {
     { label: 'GPS 噪声', value: fmtPct(stats?.noisePct), unit: '' },
     { label: '打卡命中', value: `${hitCount.value}/${total}`, unit: '个' },
     { label: '诊断通过', value: `${passed}/${diagTotal}`, unit: '项' },
-    { label: '速度波动', value: fmtFixed(stats?.speedStd ?? 0, 2), unit: 'm/s' },
-    { label: '预估步数', value: fmtInt((duration * 176) / 60), unit: '步' },
+    { label: '模拟步数', value: fmtInt(sp?.stepNum ?? 0), unit: '步' },
+    { label: '平均步频', value: fmtInt(sp?.avgCadence ?? 0), unit: '步/分' },
   ]
 })
 
@@ -360,8 +774,10 @@ const noiseActual = computed(() => preview.value?.noiseActual ?? null)
 async function generate(): Promise<void> {
   if (generating.value) return
   if (draftPath.value.length < 2) {
-    toast('请先在地图上绘制路径（至少 2 个点）', 'warning')
-    return
+    if (!handleAutoRoute(true)) {
+      toast('请先在地图上绘制路径（至少 2 个点）', 'warning')
+      return
+    }
   }
   generating.value = true
   generateError.value = ''
@@ -377,6 +793,9 @@ async function generate(): Promise<void> {
       baseSpeed: cleanSpeed,
       speedPattern: speedPattern.value,
       speedVariancePct: cleanVar,
+      stepMode: stepMode.value,
+      customSteps: stepMode.value === 'custom' ? clamp(Math.round(Number(customSteps.value) || 0), 0, 99999) : null,
+      cadenceOffset: cadenceOffset.value,
       seed: seedInput.value.trim() === '' ? null : Number(seedInput.value),
       startAt: startAt.value || toLocalInputSec(new Date()),
       startMode: startMode.value,
@@ -387,6 +806,7 @@ async function generate(): Promise<void> {
     }
     const result = await previewTrack(body)
     preview.value = result.data
+    autoThumb.value = null
     generatedParams.value = {
       targetKm: cleanKm,
       baseSpeed: cleanSpeed,
@@ -394,6 +814,7 @@ async function generate(): Promise<void> {
       speedVariancePct: cleanVar,
       noisePct: noisePct.value,
       radius: radius.value,
+      selectedSig: currentSelectedSig.value,
     }
     timeHintStale.value = false
     if (!selectedIds.value.length && result.data.anchored?.length) {
@@ -406,6 +827,7 @@ async function generate(): Promise<void> {
       stats: result.data.stats,
       diagnostics: result.data.diagnostics,
       verdict: result.data.verdict,
+      seed: result.data.seed,
       baseSpeed: result.data.baseSpeed ?? cleanSpeed,
       speedPattern: result.data.speedPattern ?? speedPattern.value,
       speedVariancePct: result.data.speedVariancePct ?? cleanVar,
@@ -416,6 +838,10 @@ async function generate(): Promise<void> {
         baseSpeed: cleanSpeed,
         speedPattern: speedPattern.value,
         speedVariancePct: cleanVar,
+        stepMode: stepMode.value,
+        customSteps: customSteps.value,
+        cadenceOffset: cadenceOffset.value,
+        selectedIds: [...selectedIds.value],
         path: draftPath.value.map((p) => [p[0], p[1]] as [number, number]),
         seed: body.seed,
         startAt: body.startAt,
@@ -491,9 +917,18 @@ async function runSubmit(): Promise<void> {
     const activePattern = track.speedPattern ?? speedPattern.value
     const activeBase = track.baseSpeed ?? baseSpeed.value
     const activeVar = track.speedVariancePct ?? speedVariancePct.value
+    const sp = liveStepPlan.value
+    const cleanCustomSteps = clamp(Math.round(Number(customSteps.value) || 0), 0, 99999)
     const result = await submitTrack({
       points: track.points,
       checkpoints: track.checkpoints,
+      imageMode: imageMode.value,
+      ...(imageMode.value === 'custom' && customThumb.value
+        ? { customFileImg: customThumb.value.dataUrl }
+        : {}),
+      ...(customRecordPhoto.value
+        ? { customRecordImg: customRecordPhoto.value.dataUrl }
+        : {}),
       submittedTrack: {
         speedPattern: activePattern,
         baseSpeed: activeBase,
@@ -502,6 +937,10 @@ async function runSubmit(): Promise<void> {
         maxSpeed: maxS,
         stats: track.stats,
         pointCount: track.points.length,
+        stepMode: stepMode.value,
+        stepNum: sp?.stepNum ?? 0,
+        avgCadence: sp?.avgCadence ?? 0,
+        imageMode: imageMode.value,
       },
       meta: {
         targetKm: Number(targetKm.value),
@@ -510,7 +949,10 @@ async function runSubmit(): Promise<void> {
         baseSpeed: activeBase,
         speedPattern: activePattern,
         speedVariancePct: activeVar,
-        seed: seedInput.value.trim() === '' ? null : Number(seedInput.value),
+        stepMode: stepMode.value,
+        customSteps: stepMode.value === 'custom' ? cleanCustomSteps : null,
+        cadenceOffset: cadenceOffset.value,
+        seed: activeSeed.value,
         startAt: startAt.value,
         startTs: toLocalTs(startAt.value),
         startMode: startMode.value,
@@ -541,8 +983,15 @@ function openSubmit(): void {
     return
   }
   if (speedChanged.value) {
-    toast('变速或轨迹参数已变更，请先点击「生成轨迹」刷新后再提交', 'warning')
+    toast('配速、路线或打卡点已变更，请先点击「生成轨迹」刷新后再提交', 'warning')
     return
+  }
+  if (imageMode.value === 'custom' && !customThumb.value) {
+    toast('已选「自定义图片」模式，请先选择要上传的缩略图（或切回自动合成地图）', 'warning')
+    return
+  }
+  if (timingWarning.value && !isDemoMode()) {
+    if (!window.confirm(`${timingWarning.value}\n\n确定仍要继续提交吗？`)) return
   }
   modalOpen.value = true
   void runSubmit()
@@ -566,7 +1015,7 @@ const submitLabel = computed(() => {
   if (!submitStatus.value) return '待提交'
   if (submitStatus.value.state === 'running') return '执行中'
   if (submitStatus.value.state === 'failed') return '提交失败'
-  return submitStatus.value.verdict.pass ? '提交成功' : '提交完成 · 待复核'
+  return submitStatus.value.verdict.pass ? '提交成功' : '已入库 · 未计入有效'
 })
 
 function stepTone(state: string): 'success' | 'danger' | 'neutral' {
@@ -582,8 +1031,19 @@ function stepText(state: string): string {
 }
 
 onMounted(() => {
-  void loadZone()
   const cached = store.preview
+  if (cached && Array.isArray(cached.params.selectedIds) && cached.params.selectedIds.length > 0) {
+    selectedIds.value = [...cached.params.selectedIds]
+    checkpointsCustom.value = true
+  }
+  const pending = consumePendingRoute()
+  if (pending && pending.path.length >= 2) {
+    draftPath.value = pending.path
+    toast(`已载入${pending.label || '历史路线'}（${pending.path.length} 个节点）`, 'success')
+    setTimeout(() => mapRef.value?.fitAll(), 80)
+  }
+  void loadZone()
+  void checkTodayDone()
   if (!cached) return
   const cachedBase = cached.baseSpeed ?? cached.params.baseSpeed ?? +(1000 / (cached.params.paceSec || 330)).toFixed(2)
   const cachedPattern: SpeedPattern = cached.speedPattern ?? cached.params.speedPattern ?? 'smooth'
@@ -594,6 +1054,7 @@ onMounted(() => {
     stats: cached.stats,
     diagnostics: cached.diagnostics,
     verdict: cached.verdict,
+    seed: cached.seed,
     baseSpeed: cachedBase,
     speedPattern: cachedPattern,
     speedVariancePct: cachedVar,
@@ -601,11 +1062,14 @@ onMounted(() => {
   baseSpeed.value = cachedBase
   speedPattern.value = cachedPattern
   speedVariancePct.value = cachedVar
+  if (cached.params.stepMode) stepMode.value = cached.params.stepMode
+  if (typeof cached.params.customSteps === 'number') customSteps.value = cached.params.customSteps
+  if (typeof cached.params.cadenceOffset === 'number') cadenceOffset.value = cached.params.cadenceOffset
   previewAt.value = cached.createdAt
   targetKm.value = cached.params.targetKm
   paceSec.value = cached.params.paceSec
   paceText.value = paceToInput(cached.params.paceSec)
-  if (Array.isArray(cached.params.path) && cached.params.path.length >= 2) {
+  if (!pending && Array.isArray(cached.params.path) && cached.params.path.length >= 2) {
     draftPath.value = cached.params.path.map((p) => [Number(p[0]), Number(p[1])] as [number, number])
   }
 
@@ -618,6 +1082,7 @@ onMounted(() => {
     speedVariancePct: cachedVar,
     noisePct: typeof cached.params.noisePct === 'number' ? cached.params.noisePct : 8,
     radius: cached.params.radius,
+    selectedSig: currentSelectedSig.value,
   }
   const cachedMode = cached.params.startMode === 'at' ? 'at' : 'now'
   nowAnchor.value = cachedMode === 'now' ? cached.params.startAt : ''
@@ -651,8 +1116,39 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="sim-grid">
-      <UiCard class="area-params" title="参数" desc="范围由跑区规则限定">
+      <UiCard class="area-params" title="参数" desc="支持自动串点环线与模板收藏">
         <div class="form">
+          <div class="field-block route-panel">
+            <div class="field-head">
+              <span class="field-label">路线方案</span>
+              <span class="field-value">
+                {{ draftPath.length >= 2 ? `已就绪 · ${measurePathKm(draftPath).toFixed(2)} km` : '未绘制' }}
+              </span>
+            </div>
+            <div class="inline-row">
+              <UiButton variant="secondary" size="sm" @click="handleAutoRoute(false)">自动串点环线</UiButton>
+              <UiButton v-if="draftPath.length >= 2" variant="ghost" size="sm" @click="startSaveRoute">收藏路线</UiButton>
+            </div>
+            <div v-if="savingRoute" class="route-save">
+              <input v-model="routeNameInput" class="inp" type="text" placeholder="路线名称（如 田径场顺跑）" @keydown.enter.prevent="confirmSaveRoute" />
+              <div class="inline-row">
+                <UiButton variant="primary" size="sm" @click="confirmSaveRoute">确定</UiButton>
+                <UiButton variant="ghost" size="sm" @click="savingRoute = false">取消</UiButton>
+              </div>
+            </div>
+            <div v-if="savedRoutes.length" class="lucky-group">
+              <span class="lucky-group__title">已收藏路线（点击即载入）</span>
+              <div class="chips">
+                <span v-for="rt in savedRoutes" :key="rt.id" class="saved-chip">
+                  <button type="button" class="saved-chip__main" :title="`${rt.lengthKm.toFixed(2)} km`" @click="applySavedRoute(rt)">
+                    {{ rt.name }}
+                  </button>
+                  <button type="button" class="saved-chip__del" title="删除收藏" @click="removeSavedRoute(rt.id)">×</button>
+                </span>
+              </div>
+            </div>
+          </div>
+
           <div class="field-block">
             <div class="field-head">
               <span class="field-label">目标里程</span>
@@ -667,9 +1163,9 @@ onBeforeUnmount(() => {
 
           <div class="field-block speed-panel">
             <label class="field-head" for="sim-base-speed">
-              <span class="field-label">速度滑条（基准）</span>
+              <span class="field-label">速度与配速</span>
               <span class="field-value">
-                {{ fmtFixed(baseSpeed, 2) }} m/s · {{ fmtFixed(baseSpeed * 3.6, 1) }} km/h（{{ speedBandLabel(baseSpeed) }}）
+                {{ fmtFixed(baseSpeed, 2) }} m/s · {{ fmtPace(paceSec) }}/km（{{ speedBandLabel(baseSpeed) }}）
               </span>
             </label>
             <input
@@ -680,7 +1176,7 @@ onBeforeUnmount(() => {
               :max="MAX_SPEED"
               step="0.05"
               :value="baseSpeed"
-              :aria-valuetext="`${fmtFixed(baseSpeed, 2)} 米每秒，${speedBandLabel(baseSpeed)}`"
+              :aria-valuetext="`${fmtFixed(baseSpeed, 2)} 米每秒，配速 ${fmtPace(paceSec)}，${speedBandLabel(baseSpeed)}`"
               @input="setSpeed(Number(($event.target as HTMLInputElement).value))"
             />
             <div class="speed-marks" role="group" aria-label="速度刻度">
@@ -694,17 +1190,42 @@ onBeforeUnmount(() => {
                 @click="setSpeed(mark.value)"
               >{{ mark.label }}</button>
             </div>
-            <div class="field-foot">
-              <span class="field-hint">点击刻度快速切换（1.2 ~ 5.6 m/s，与下方配速联动）</span>
-              <input
-                :value="baseSpeed"
-                class="inp field-input"
-                type="number"
-                :min="MIN_SPEED"
-                :max="MAX_SPEED"
-                step="0.05"
-                @change="setSpeed(Number(($event.target as HTMLInputElement).value))"
-              />
+            <div class="dual-inputs">
+              <label class="dual-inputs__item">
+                <span>速度(m/s)</span>
+                <input
+                  :value="baseSpeed"
+                  class="inp field-input"
+                  type="number"
+                  :min="MIN_SPEED"
+                  :max="MAX_SPEED"
+                  step="0.05"
+                  @change="setSpeed(Number(($event.target as HTMLInputElement).value))"
+                />
+              </label>
+              <label class="dual-inputs__item">
+                <span>配速</span>
+                <input
+                  v-model="paceText"
+                  class="inp field-input"
+                  type="text"
+                  inputmode="numeric"
+                  @change="onPaceTextChange"
+                  @blur="onPaceTextChange"
+                />
+              </label>
+            </div>
+            <div class="chips">
+              <button
+                v-for="preset in pacePresets"
+                :key="preset"
+                type="button"
+                class="chip"
+                :class="{ 'is-active': paceSec === preset }"
+                @click="setPace(preset)"
+              >
+                {{ fmtPace(preset) }}
+              </button>
             </div>
 
             <div class="field-sub">
@@ -733,76 +1254,112 @@ onBeforeUnmount(() => {
             <span v-else class="field-hint">均衡稳速：保留约 ±4.5% 自然呼吸微浮（{{ estimatedSpeedRange }}）</span>
           </div>
 
-          <div class="field-block">
+          <div class="field-block step-panel">
             <div class="field-head">
-              <span class="field-label">目标配速</span>
-              <span class="field-value">{{ fmtPace(paceSec) }}/km</span>
-            </div>
-            <input
-              class="range"
-              type="range"
-              :min="MIN_PACE"
-              :max="MAX_PACE"
-              step="5"
-              :value="paceSec"
-              @input="setPace(Number(($event.target as HTMLInputElement).value))"
-            />
-            <div class="field-foot">
-              <span class="field-hint">跑区合格通常 3'00" ~ 9'00"</span>
-              <input
-                v-model="paceText"
-                class="inp field-input"
-                type="text"
-                inputmode="numeric"
-                @change="onPaceTextChange"
-                @blur="onPaceTextChange"
-              />
-            </div>
-            <div class="chips">
-              <button
-                v-for="preset in pacePresets"
-                :key="preset"
-                type="button"
-                class="chip"
-                :class="{ 'is-active': paceSec === preset }"
-                @click="setPace(preset)"
-              >
-                {{ fmtPace(preset) }}
-              </button>
-            </div>
-          </div>
-
-          <UiField label="随机种子" hint="留空则由服务端随机，同一种子可复现同一轨迹">
-            <div class="inline-row">
-              <input v-model="seedInput" class="inp" type="number" placeholder="留空随机" />
-              <UiButton variant="secondary" size="sm" @click="randomSeed">随机</UiButton>
-            </div>
-          </UiField>
-
-          <div class="field-block">
-            <div class="field-head">
-              <span class="field-label">判定半径</span>
-              <span class="field-value">{{ radius }} m</span>
-            </div>
-            <input v-model.number="radius" class="range" type="range" min="10" max="80" step="5" />
-            <div class="field-foot">
-              <span class="field-hint">10 ~ 80 m，随 meta 一起提交</span>
-            </div>
-          </div>
-
-          <div class="field-block">
-            <div class="field-head">
-              <span class="field-label">GPS 噪声</span>
-              <span class="field-value">{{ noisePct }}%</span>
-            </div>
-            <input v-model.number="noisePct" class="range" type="range" min="0" max="45" step="1" />
-            <div class="field-foot">
-              <span class="field-hint">
-                抖动使里程放大的比例；真实记录约 5%~15%。设为 0 表示不加人为抖动，
-                路线本身有弯时诊断里仍会显示约 2%~3% 底噪。
+              <span class="field-label">步数与步频模拟</span>
+              <span class="field-value">
+                <template v-if="liveStepPlan">
+                  {{ fmtInt(liveStepPlan.stepNum) }} 步 · {{ liveStepPlan.avgCadence }}/分
+                </template>
+                <template v-else-if="stepMode === 'custom'">
+                  {{ fmtInt(customSteps) }} 步（自定义）
+                </template>
+                <template v-else-if="stepMode === 'zero'">0 步</template>
+                <template v-else>约 {{ fmtInt(naturalStepsEstimate) }} 步</template>
               </span>
-              <span v-if="noiseActual !== null" class="field-hint">本次实际 {{ noiseActual }}%</span>
             </div>
+
+            <div class="seg" role="group" aria-label="步数模拟模式">
+              <button
+                type="button"
+                class="seg__btn"
+                :class="{ 'is-active': stepMode === 'auto' }"
+                @click="stepMode = 'auto'"
+              >拟真联动</button>
+              <button
+                type="button"
+                class="seg__btn"
+                :class="{ 'is-active': stepMode === 'custom' }"
+                @click="stepMode = 'custom'"
+              >吉利 / 自定</button>
+              <button
+                type="button"
+                class="seg__btn"
+                :class="{ 'is-active': stepMode === 'zero' }"
+                @click="stepMode = 'zero'"
+              >零步(0)</button>
+            </div>
+
+            <template v-if="stepMode === 'auto'">
+              <div class="field-head">
+                <span class="field-label">步频风格微调</span>
+                <span class="field-value">
+                  {{ cadenceOffset > 0 ? `+${cadenceOffset}` : cadenceOffset }} 步/分（{{ cadenceStyleLabel(cadenceOffset) }}）
+                </span>
+              </div>
+              <input v-model.number="cadenceOffset" class="range" type="range" min="-20" max="20" step="1" />
+              <span class="field-hint">
+                {{ liveStepPlan ? liveStepPlan.note : `随实时速度曲线自动推算每分钟步频（约 150~185 步/分），当前里程预计约 ${fmtInt(naturalStepsEstimate)} 步` }}
+              </span>
+            </template>
+
+            <template v-else-if="stepMode === 'custom'">
+              <div class="inline-row">
+                <input
+                  v-model.number="customSteps"
+                  class="inp"
+                  type="number"
+                  min="0"
+                  max="99999"
+                  step="1"
+                  placeholder="输入目标总步数"
+                />
+                <UiButton variant="secondary" size="sm" @click="handleRollLucky">摇靓号</UiButton>
+              </div>
+
+              <div class="lucky-group">
+                <span class="lucky-group__title">贴合当前里程的隐蔽靓号（步频自然）</span>
+                <div class="chips">
+                  <button
+                    v-for="item in stealthLuckyList"
+                    :key="`s-${item.steps}`"
+                    type="button"
+                    class="chip chip--stealth"
+                    :class="{ 'is-active': customSteps === item.steps }"
+                    :title="`${item.steps} 步 · ${item.tag}`"
+                    @click="pickLuckySteps(item.steps, item.tag)"
+                  >{{ item.steps }}</button>
+                </div>
+              </div>
+
+              <div class="lucky-group">
+                <span class="lucky-group__title">经典整活靓号</span>
+                <div class="chips">
+                  <button
+                    v-for="item in CLASSIC_LUCKY_PRESETS"
+                    :key="`c-${item.steps}`"
+                    type="button"
+                    class="chip"
+                    :class="{ 'is-active': customSteps === item.steps }"
+                    :title="`${item.steps} 步 · ${item.tag}`"
+                    @click="pickLuckySteps(item.steps, item.tag)"
+                  >{{ item.steps }}</button>
+                </div>
+              </div>
+
+              <span
+                class="field-hint"
+                :class="{ 'hint-natural': liveStepPlan?.realism === 'natural', 'hint-playful': liveStepPlan?.realism === 'playful' }"
+              >
+                {{ liveStepPlan ? liveStepPlan.note : '将按速度曲线起伏等比例分配每分钟步频，保证 step_info 求和精确等于所填步数' }}
+              </span>
+            </template>
+
+            <template v-else>
+              <span class="field-hint">
+                保持旧版默认行为：提交 step_num=0 且 step_info 全为 0。
+              </span>
+            </template>
           </div>
 
           <UiField
@@ -822,13 +1379,20 @@ onBeforeUnmount(() => {
               <button type="button" class="chip" @click="setStartOffset(-30)">30 分钟前</button>
               <button type="button" class="chip" @click="setStartOffset(-90)">90 分钟前</button>
             </div>
+            <p v-if="timingWarning" class="timing-warn" role="alert">{{ timingWarning }}</p>
           </UiField>
 
           <div class="field-block">
             <div class="field-head">
               <span class="field-label">必须打卡的点</span>
               <span class="field-value">
-                {{ selectedIds.length ? `${selectedIds.length} 个` : '自动选 2 个' }}
+                {{
+                  !selectedIds.length
+                    ? '自动选 2 个'
+                    : selectedIds.length === zoneCheckpoints.length && zoneCheckpoints.length > 0
+                      ? `全选 ${selectedIds.length} 个`
+                      : `${selectedIds.length}/${zoneCheckpoints.length} 个`
+                }}
               </span>
             </div>
             <div class="chips chips--cps">
@@ -844,6 +1408,14 @@ onBeforeUnmount(() => {
                 {{ cp.name }}
               </button>
               <button
+                v-if="zoneCheckpoints.length > 0 && selectedIds.length < zoneCheckpoints.length"
+                type="button"
+                class="chip chip--ghost"
+                @click="selectAllCheckpoints"
+              >
+                全选
+              </button>
+              <button
                 v-if="selectedIds.length"
                 type="button"
                 class="chip chip--ghost"
@@ -856,6 +1428,162 @@ onBeforeUnmount(() => {
               <span class="field-hint">
                 轨迹会在所选打卡点坐标上精确落脚并驻留若干帧（服务端按「真的跑过」判定）
               </span>
+            </div>
+          </div>
+
+          <div class="field-block thumb-panel">
+            <div class="field-head">
+              <span class="field-label">列表缩略图（上传 OSS）</span>
+              <span class="field-value">{{ imageMode === 'custom' ? '自定义图片' : '自动合成地图' }}</span>
+            </div>
+
+            <div class="seg" role="group" aria-label="缩略图来源">
+              <button
+                type="button"
+                class="seg__btn"
+                :class="{ 'is-active': imageMode === 'auto' }"
+                @click="imageMode = 'auto'"
+              >自动合成地图</button>
+              <button
+                type="button"
+                class="seg__btn"
+                :class="{ 'is-active': imageMode === 'custom' }"
+                @click="imageMode = 'custom'"
+              >上传自定义图片</button>
+            </div>
+
+            <template v-if="imageMode === 'auto'">
+              <span class="field-hint">
+                提交时自动拉取高德街道瓦片，叠加乐跑绿色轨迹与打卡点合成 PNG 并上传至 OSS（file_img）。
+              </span>
+              <div class="inline-row">
+                <UiButton
+                  variant="secondary"
+                  size="sm"
+                  :loading="autoThumbLoading"
+                  :disabled="!preview"
+                  @click="loadAutoThumbPreview"
+                >
+                  {{ autoThumb ? '刷新合成预览' : '预览合成缩略图' }}
+                </UiButton>
+                <UiButton
+                  v-if="autoThumb"
+                  variant="ghost"
+                  size="sm"
+                  @click="downloadDataUrl(autoThumb.dataUrl, `lepao-map-${Date.now()}.png`)"
+                >保存图片</UiButton>
+              </div>
+              <div v-if="autoThumb" class="thumb-preview">
+                <img :src="autoThumb.dataUrl" alt="自动合成地图缩略图" class="thumb-preview__img" />
+                <div class="thumb-preview__meta">
+                  <span>{{ autoThumb.width }}×{{ autoThumb.height }} · {{ (autoThumb.bytes / 1024).toFixed(1) }} KB</span>
+                  <span>缩放 z={{ autoThumb.zoom }} · 瓦片 {{ autoThumb.tilesOk }}/{{ autoThumb.tilesTotal }}</span>
+                </div>
+              </div>
+            </template>
+
+            <template v-else>
+              <input
+                ref="thumbInputRef"
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/bmp"
+                class="sr-file"
+                @change="onThumbInputChange"
+              />
+              <div
+                v-if="!customThumb"
+                class="upload-drop"
+                :class="{ 'is-drag': thumbDragging }"
+                role="button"
+                tabindex="0"
+                @click="thumbInputRef?.click()"
+                @keydown.enter.prevent="thumbInputRef?.click()"
+                @dragover.prevent="thumbDragging = true"
+                @dragleave.prevent="thumbDragging = false"
+                @drop.prevent="onThumbDrop"
+              >
+                <span class="upload-drop__title">点击选择或拖入自定义图片</span>
+                <span class="upload-drop__hint">支持 PNG / JPG / WebP，提交时直接上传 OSS 作为记录缩略图</span>
+              </div>
+              <div v-else class="thumb-preview">
+                <img :src="customThumb.dataUrl" :alt="customThumb.name" class="thumb-preview__img" />
+                <div class="thumb-preview__meta">
+                  <span class="u-ellipsis" :title="customThumb.name">{{ customThumb.name }}</span>
+                  <span>{{ customThumb.width }}×{{ customThumb.height }} · {{ (customThumb.bytes / 1024).toFixed(1) }} KB</span>
+                </div>
+                <div class="inline-row">
+                  <UiButton variant="secondary" size="sm" @click="thumbInputRef?.click()">更换图片</UiButton>
+                  <UiButton variant="ghost" size="sm" @click="customThumb = null">移除</UiButton>
+                </div>
+              </div>
+            </template>
+
+            <div class="field-sub">
+              <div class="field-head">
+                <span class="field-label">附加运动照片（record_img，可选）</span>
+                <button
+                  v-if="!customRecordPhoto"
+                  type="button"
+                  class="chip"
+                  @click="recordPhotoInputRef?.click()"
+                >添加照片</button>
+              </div>
+              <input
+                ref="recordPhotoInputRef"
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/bmp"
+                class="sr-file"
+                @change="onRecordPhotoChange"
+              />
+              <span v-if="!customRecordPhoto" class="field-hint">
+                默认留空；若跑区要求附带运动打卡照片，可在此选择自定义图片一并上传 OSS。
+              </span>
+              <div v-else class="record-photo-bar">
+                <img :src="customRecordPhoto.dataUrl" :alt="customRecordPhoto.name" class="record-photo-bar__img" />
+                <div class="record-photo-bar__info">
+                  <span class="record-photo-bar__name" :title="customRecordPhoto.name">{{ customRecordPhoto.name }}</span>
+                  <span class="field-hint">{{ customRecordPhoto.width }}×{{ customRecordPhoto.height }} · {{ (customRecordPhoto.bytes / 1024).toFixed(1) }} KB</span>
+                </div>
+                <UiButton variant="ghost" size="sm" @click="customRecordPhoto = null">移除</UiButton>
+              </div>
+            </div>
+          </div>
+
+          <div class="field-block adv-box">
+            <button type="button" class="adv-toggle" @click="advancedOpen = !advancedOpen">
+              <span class="adv-toggle__summary">
+                高级参数（噪声 {{ noisePct }}% · 半径 {{ radius }}m · {{ seedInput ? `种子 ${seedInput}` : '随机种子' }}）
+              </span>
+              <span class="adv-toggle__act">{{ advancedOpen ? '收起' : '展开' }}</span>
+            </button>
+
+            <div v-show="advancedOpen" class="adv-body">
+              <div class="field-block">
+                <div class="field-head">
+                  <span class="field-label">GPS 噪声</span>
+                  <span class="field-value">{{ noisePct }}%</span>
+                </div>
+                <input v-model.number="noisePct" class="range" type="range" min="0" max="45" step="1" />
+                <div class="field-foot">
+                  <span class="field-hint">真实记录约 5%~15%；0 为不加人为抖动</span>
+                  <span v-if="noiseActual !== null" class="field-hint">本次实际 {{ noiseActual }}%</span>
+                </div>
+              </div>
+
+              <div class="field-block">
+                <div class="field-head">
+                  <span class="field-label">判定半径</span>
+                  <span class="field-value">{{ radius }} m</span>
+                </div>
+                <input v-model.number="radius" class="range" type="range" min="10" max="80" step="5" />
+              </div>
+
+              <UiField label="随机种子" hint="留空则每次随机生成全新轨迹；填写数字可复现">
+                <div class="inline-row">
+                  <input v-model="seedInput" class="inp" type="number" placeholder="留空随机" />
+                  <UiButton variant="secondary" size="sm" @click="randomSeed">随机</UiButton>
+                </div>
+              </UiField>
             </div>
           </div>
         </div>
@@ -884,6 +1612,7 @@ onBeforeUnmount(() => {
           :path="draftPath"
           @update:path="onPathUpdate"
           @clear="clearAllTrack"
+          @auto-route="handleAutoRoute(false)"
           :points="preview?.points ?? []"
           :checkpoints="mapCheckpoints"
           :height="520"
@@ -930,6 +1659,21 @@ onBeforeUnmount(() => {
             <SpeedChart :series="speeds" :checkpoints="checkpointIdx" :height="148" />
           </div>
 
+          <div v-if="liveStepPlan" class="diag-block">
+            <div class="diag-block__head">
+              <span class="diag-block__title">每分钟步频（step_info）</span>
+              <span class="diag-block__meta">
+                {{ liveStepPlan.mode === 'custom' ? '自定义靓号' : liveStepPlan.mode === 'zero' ? '零步模式' : '拟真联动' }}
+                <template v-if="liveStepPlan.avgStrideM > 0"> · 步幅 {{ liveStepPlan.avgStrideM }} m</template>
+              </span>
+            </div>
+            <StepChart
+              :steps-list="liveStepPlan.stepInfo.list"
+              :bucket-seconds="liveStepPlan.bucketSeconds"
+              :height="132"
+            />
+          </div>
+
           <div v-if="verdict && !verdict.pass && verdict.reasons.length" class="reasons">
           <p class="reasons__title">未通过原因</p>
             <p v-for="(reason, index) in verdict.reasons" :key="index" class="reasons__item">{{ reason }}</p>
@@ -947,16 +1691,40 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="actions">
-      <span class="actions__hint">
-        {{ speedChanged ? '变速或路线参数已变更，请先点击「生成轨迹」刷新后再提交' : previewAt ? '提交时将直接携带当前生成的变速轨迹与统计数据' : '生成变速轨迹后即可提交' }}
-      </span>
-      <UiButton variant="ghost" :disabled="generating" @click="resetSimulation">
-        清空重置
-      </UiButton>
-      <UiButton variant="primary" :loading="generating" :disabled="draftPath.length < 2" @click="generate">生成轨迹</UiButton>
-      <UiButton variant="secondary" :disabled="!preview || generating || speedChanged" @click="openSubmit">
-        {{ isDemoMode() ? '模拟提交' : '提交到服务器' }}
-      </UiButton>
+      <div class="actions__info">
+        <UiTag v-if="todayValidDone" tone="warning">今日已有有效记录</UiTag>
+        <span class="actions__hint">
+          {{
+            speedChanged
+              ? '配速、路线或打卡点已变更，请先刷新轨迹'
+              : preview
+                ? `就绪：${fmtKm(preview.stats.distanceKm)} km · ${fmtPace(preview.stats.paceSecPerKm)}/km · ${fmtInt(liveStepPlan?.stepNum ?? 0)} 步`
+                : draftPath.length >= 2
+                  ? '路线已绘好，点击「生成轨迹」查看预览'
+                  : '懒得画图可直接点「一键串点并生成」'
+          }}
+        </span>
+      </div>
+      <div class="actions__btns">
+        <UiButton variant="ghost" :disabled="generating" @click="resetSimulation">
+          清空重置
+        </UiButton>
+        <UiButton
+          :variant="preview && !speedChanged ? 'secondary' : 'primary'"
+          :loading="generating"
+          :disabled="generating"
+          @click="generate"
+        >
+          {{ preview && !speedChanged ? '换曲线重生成' : draftPath.length < 2 ? '一键串点并生成' : '生成轨迹' }}
+        </UiButton>
+        <UiButton
+          :variant="preview && !speedChanged ? 'primary' : 'secondary'"
+          :disabled="!preview || generating || speedChanged"
+          @click="openSubmit"
+        >
+          {{ isDemoMode() ? '模拟提交' : '提交到服务器' }}
+        </UiButton>
+      </div>
     </div>
 
     <UiModal :open="modalOpen" :title="isDemoMode() ? '模拟提交' : '提交到服务器'" :width="640" @close="closeModal">
@@ -993,10 +1761,14 @@ onBeforeUnmount(() => {
             {{ fmtDuration(submitStatus.submittedTrack.stats.durationSec) }} ·
             {{ fmtPace(submitStatus.submittedTrack.stats.paceSecPerKm) }}/km ·
             {{ fmtInt(submitStatus.submittedTrack.pointCount) }} 个轨迹点
+            <template v-if="submitStatus.submittedTrack.stepNum !== undefined">
+              · {{ fmtInt(submitStatus.submittedTrack.stepNum) }} 步（{{ submitStatus.submittedTrack.avgCadence ?? 0 }} 步/分）
+            </template>
+            <template v-if="submitStatus.submittedTrack.imageNote"> · {{ submitStatus.submittedTrack.imageNote }}</template>
           </p>
           <UiStatus
             :tone="submitStatus.verdict.pass ? 'success' : 'warning'"
-            :label="isDemoMode() ? '模拟提交完成' : submitStatus.verdict.pass ? '服务端判定通过' : '服务端判定待复核'"
+            :label="isDemoMode() ? '模拟提交完成' : submitStatus.verdict.pass ? '服务端判定通过' : '未计入有效成绩（请看下方原因）'"
           />
           <p v-for="(reason, index) in submitStatus.verdict.reasons" :key="index" class="submit__reason">
             {{ reason }}
@@ -1006,6 +1778,16 @@ onBeforeUnmount(() => {
 
       <template #footer>
         <UiButton variant="ghost" @click="closeModal">关闭</UiButton>
+        <UiButton
+          v-if="submitStatus && submitStatus.state === 'done'"
+          variant="secondary"
+          @click="router.push('/')"
+        >返回概览</UiButton>
+        <UiButton
+          v-if="submitStatus && submitStatus.state === 'done' && submitStatus.recordId"
+          variant="primary"
+          @click="router.push(`/records/${submitStatus.recordId}`)"
+        >查看该条记录详情</UiButton>
         <UiButton v-if="submitError" variant="primary" :loading="submitting" :disabled="speedChanged" @click="runSubmit">重试</UiButton>
       </template>
     </UiModal>
@@ -1054,12 +1836,250 @@ onBeforeUnmount(() => {
   gap: 6px;
 }
 
-.speed-panel {
+.route-panel,
+.speed-panel,
+.step-panel,
+.thumb-panel {
   padding: 10px;
   border: 1px solid var(--c-border);
   border-radius: var(--r);
   background: var(--c-surface-2);
   gap: 8px;
+}
+
+.route-save {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.saved-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+  overflow: hidden;
+}
+
+.saved-chip__main {
+  border: 0;
+  background: transparent;
+  padding: 3px 7px;
+  font-size: 11px;
+  color: var(--c-text-2);
+  cursor: pointer;
+}
+
+.saved-chip__main:hover {
+  color: var(--c-primary);
+  background: var(--c-primary-soft);
+}
+
+.saved-chip__del {
+  border: 0;
+  border-left: 1px solid var(--c-border);
+  background: transparent;
+  padding: 3px 6px;
+  font-size: 11px;
+  color: var(--c-text-3);
+  cursor: pointer;
+}
+
+.saved-chip__del:hover {
+  color: var(--c-danger);
+  background: var(--c-danger-soft);
+}
+
+.dual-inputs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.dual-inputs__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--c-text-2);
+}
+
+.dual-inputs__item .field-input {
+  width: 72px;
+}
+
+.adv-box {
+  border: 1px solid var(--c-border);
+  border-radius: var(--r);
+  background: var(--c-surface-2);
+  padding: 8px 10px;
+}
+
+.adv-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font-size: 11.5px;
+  color: var(--c-text-2);
+  cursor: pointer;
+  text-align: left;
+}
+
+.adv-toggle__act {
+  color: var(--c-primary);
+  flex-shrink: 0;
+}
+
+.adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 10px;
+  margin-top: 6px;
+  border-top: 1px dashed var(--c-border);
+}
+
+.lucky-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lucky-group__title {
+  font-size: 11px;
+  color: var(--c-text-3);
+}
+
+.chip--stealth {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.chip--stealth.is-active {
+  border-color: #16a34a;
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.hint-natural {
+  color: #15803d;
+}
+
+.hint-playful {
+  color: #b45309;
+}
+
+.sr-file {
+  display: none;
+}
+
+.upload-drop {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 16px 10px;
+  border: 1px dashed var(--c-border-strong);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color var(--t), background-color var(--t);
+}
+
+.upload-drop:hover,
+.upload-drop.is-drag {
+  border-color: var(--c-primary);
+  background: var(--c-primary-soft);
+}
+
+.upload-drop__title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--c-text);
+}
+
+.upload-drop__hint {
+  font-size: 11px;
+  color: var(--c-text-3);
+  line-height: 1.45;
+}
+
+.thumb-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+}
+
+.thumb-preview__img {
+  width: 100%;
+  max-height: 210px;
+  object-fit: contain;
+  border-radius: 4px;
+  background: #f4f3ef;
+}
+
+.thumb-preview__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--c-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.u-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--c-text-2);
+}
+
+.record-photo-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+  background: var(--c-surface);
+}
+
+.record-photo-bar__img {
+  width: 40px;
+  height: 40px;
+  object-fit: cover;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.record-photo-bar__info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.record-photo-bar__name {
+  font-size: 12px;
+  color: var(--c-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .field-sub {
@@ -1100,6 +2120,17 @@ onBeforeUnmount(() => {
 .field-hint {
   font-size: 11px;
   color: var(--c-text-3);
+}
+
+.timing-warn {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border: 1px solid #fde68a;
+  border-radius: var(--r-sm);
+  background: #fffbeb;
+  color: #b45309;
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 .field-input {
@@ -1328,18 +2359,40 @@ onBeforeUnmount(() => {
 }
 
 .actions {
+  position: sticky;
+  bottom: 12px;
+  z-index: 25;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-lg);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-hover);
+}
+
+.actions__info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  padding: 12px 0 4px;
-  border-top: 1px solid var(--c-border);
+  min-width: 0;
 }
 
 .actions__hint {
-  margin-right: auto;
   font-size: 12px;
-  color: var(--c-text-3);
+  color: var(--c-text-2);
+}
+
+.actions__btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
 }
 
 .alert {

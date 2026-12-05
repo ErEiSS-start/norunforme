@@ -12,6 +12,7 @@ import {
   fmtShortDateTime,
   fmtWindowValue,
   recordStatusOf,
+  toDate,
 } from '../lib/format'
 import { setProfile, isDemoMode, store } from '../store'
 import UiButton from '../components/ui/UiButton.vue'
@@ -43,6 +44,71 @@ const weekNum = computed(() => profile.value?.week_num ?? 0)
 const pointCount = computed(() => zone.value?.checkpoints.length ?? zone.value?.rules.pointNumOnline ?? 0)
 
 const rules = computed(() => zone.value?.rules ?? null)
+
+function localDayKey(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function loadNumberPref(key: string, fallback: number): number {
+  try {
+    const n = Number(localStorage.getItem(key))
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+function loadStrPref(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) || fallback
+  } catch {
+    return fallback
+  }
+}
+
+const goalRuns = ref<number>(loadNumberPref('lepao.web.goal_runs', 30))
+const goalDate = ref<string>(loadStrPref('lepao.web.goal_date', '2026-12-27'))
+const editingGoal = ref(false)
+
+function saveGoal(): void {
+  goalRuns.value = Math.max(1, Math.min(200, Math.round(Number(goalRuns.value) || 30)))
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(goalDate.value)) goalDate.value = '2026-12-27'
+  try {
+    localStorage.setItem('lepao.web.goal_runs', String(goalRuns.value))
+    localStorage.setItem('lepao.web.goal_date', goalDate.value)
+  } catch {
+  }
+  editingGoal.value = false
+}
+
+const todayRecord = computed<RunRecord | null>(() => {
+  const todayKey = localDayKey(new Date())
+  for (const r of records.value) {
+    if (Number(r.record_status) !== 1) continue
+    const d = toDate(r.start_time)
+    if (d && localDayKey(d) === todayKey) return r
+  }
+  return null
+})
+
+const goalMetrics = computed(() => {
+  const done = Number(validNum.value) || 0
+  const target = Math.max(1, goalRuns.value)
+  const remainRuns = Math.max(0, target - done)
+  const pct = Math.min(100, Math.round((done / target) * 100))
+
+  const now = new Date()
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const parts = goalDate.value.split('-').map(Number)
+  const endDay = parts.length === 3 && parts.every(Number.isFinite)
+    ? new Date(parts[0], parts[1] - 1, parts[2]).getTime()
+    : todayStart
+  const daysInclusive = Math.max(0, Math.floor((endDay - todayStart) / 86400000) + 1)
+  const availQuota = Math.max(0, daysInclusive - (todayRecord.value ? 1 : 0))
+  const projectedMax = done + availQuota
+
+  return { done, target, remainRuns, pct, daysInclusive, availQuota, projectedMax }
+})
 
 const columns = [
   { key: 'start_time', label: '时间', width: '132px' },
@@ -85,7 +151,10 @@ async function load(): Promise<void> {
 
 function openRecord(row: Record<string, unknown>): void {
   const id = String(row.id ?? '')
-  if (id) router.push(`/records/${id}`)
+  if (!id) return
+  const d = toDate(row.start_time)
+  const qs = d ? `?year=${d.getFullYear()}` : ''
+  router.push(`/records/${id}${qs}`)
 }
 
 onMounted(load)
@@ -128,6 +197,71 @@ onMounted(load)
     </template>
 
     <template v-else>
+      <UiCard flush>
+        <div class="sprint-bar">
+          <div class="sprint-today">
+            <div class="sprint-today__head">
+              <span class="sprint-dot" :class="todayRecord ? 'is-done' : 'is-todo'"></span>
+              <strong class="sprint-today__title">
+                {{ todayRecord ? '今日有效打卡已完成' : '今日尚未完成有效打卡' }}
+              </strong>
+            </div>
+            <p class="sprint-today__desc">
+              <template v-if="todayRecord">
+                本次 {{ fmtKm(todayRecord.distance) }} km · 用时 {{ fmtDuration(todayRecord.used_time) }} · 每日名额已稳稳落袋
+              </template>
+              <template v-else>
+                每自然日限计 1 次有效成绩，记得在今天 24:00 前完成上传
+              </template>
+            </p>
+            <div class="sprint-today__act">
+              <UiButton v-if="todayRecord" variant="secondary" size="sm" @click="openRecord(todayRecord as unknown as Record<string, unknown>)">
+                查看今日记录
+              </UiButton>
+              <UiButton v-else variant="primary" size="sm" @click="router.push('/simulate')">
+                去一键模拟打卡
+              </UiButton>
+              <UiButton variant="ghost" size="sm" @click="router.push('/autopilot')">
+                配置自动托管 / 配额雷达
+              </UiButton>
+            </div>
+          </div>
+
+          <div class="sprint-goal">
+            <div class="sprint-goal__head">
+              <span class="sprint-goal__title">
+                学期冲刺进度：<strong>{{ goalMetrics.done }}</strong> / {{ goalMetrics.target }} 次（{{ goalMetrics.pct }}%）
+              </span>
+              <button type="button" class="link-btn" @click="editingGoal = !editingGoal">
+                {{ editingGoal ? '收起' : '调整目标' }}
+              </button>
+            </div>
+            <div class="sprint-progress" role="progressbar" :aria-valuenow="goalMetrics.pct" aria-valuemin="0" aria-valuemax="100">
+              <div class="sprint-progress__fill" :style="{ width: `${goalMetrics.pct}%` }"></div>
+            </div>
+            <p class="sprint-goal__sub">
+              <template v-if="goalMetrics.remainRuns <= 0">
+                已达成 {{ goalMetrics.target }} 次学期目标，可继续巩固里程！
+              </template>
+              <template v-else>
+                距 {{ goalDate }} 剩 {{ goalMetrics.daysInclusive }} 天 · 按每日 1 次还可拿 {{ goalMetrics.availQuota }} 次（全勤预计 {{ goalMetrics.projectedMax }} 次）
+              </template>
+            </p>
+            <div v-if="editingGoal" class="sprint-edit">
+              <label class="sprint-edit__item">
+                <span>目标次数</span>
+                <input v-model.number="goalRuns" class="inp sprint-inp-num" type="number" min="1" max="200" />
+              </label>
+              <label class="sprint-edit__item">
+                <span>截止日期</span>
+                <input v-model="goalDate" class="inp sprint-inp-date" type="date" />
+              </label>
+              <UiButton variant="secondary" size="sm" @click="saveGoal">保存</UiButton>
+            </div>
+          </div>
+        </div>
+      </UiCard>
+
       <div class="grid-stats">
         <UiStat label="有效次数" :value="validNum" unit="次" delta-label="本学期累计" />
         <UiStat label="有效公里" :value="fmtKm(validDistance)" unit="km" delta-label="本学期累计" />
@@ -210,6 +344,143 @@ onMounted(load)
 </template>
 
 <style scoped>
+.sprint-bar {
+  display: grid;
+  grid-template-columns: 1.05fr 1.25fr;
+  gap: 20px;
+  padding: 16px 18px;
+  align-items: center;
+}
+
+.sprint-today {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 16px;
+  border-right: 1px solid var(--c-border);
+}
+
+.sprint-today__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sprint-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.sprint-dot.is-done {
+  background: var(--c-success);
+  box-shadow: 0 0 0 3px var(--c-success-soft);
+}
+
+.sprint-dot.is-todo {
+  background: var(--c-warning);
+  box-shadow: 0 0 0 3px var(--c-warning-soft);
+}
+
+.sprint-today__title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--c-text);
+}
+
+.sprint-today__desc {
+  font-size: 12px;
+  color: var(--c-text-2);
+}
+
+.sprint-today__act {
+  margin-top: 2px;
+}
+
+.sprint-goal {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sprint-goal__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sprint-goal__title {
+  font-size: 13px;
+  color: var(--c-text-2);
+}
+
+.sprint-goal__title strong {
+  color: var(--c-text);
+  font-size: 15px;
+}
+
+.sprint-goal__sub {
+  font-size: 12px;
+  color: var(--c-text-3);
+}
+
+.sprint-progress {
+  height: 8px;
+  width: 100%;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.sprint-progress__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb, #10b981);
+  transition: width 240ms ease;
+}
+
+.sprint-edit {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.sprint-edit__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--c-text-2);
+}
+
+.sprint-inp-num {
+  width: 72px;
+  height: 28px;
+}
+
+.sprint-inp-date {
+  width: 132px;
+  height: 28px;
+}
+
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+  color: var(--c-primary);
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
 .grid-stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -258,6 +529,18 @@ onMounted(load)
 }
 
 @media (max-width: 1024px) {
+  .sprint-bar {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+
+  .sprint-today {
+    padding-right: 0;
+    padding-bottom: 12px;
+    border-right: 0;
+    border-bottom: 1px solid var(--c-border);
+  }
+
   .grid-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

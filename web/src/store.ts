@@ -6,6 +6,7 @@ import type {
   Profile,
   SessionMeta,
   SpeedPattern,
+  StepMode,
   TrackCheckpoint,
   TrackPointDTO,
   TrackStats,
@@ -26,6 +27,7 @@ export interface PreviewCache {
   stats: TrackStats
   diagnostics: DiagnosticItem[]
   verdict: Verdict
+  seed?: number
   baseSpeed?: number
   speedPattern?: SpeedPattern
   speedVariancePct?: number
@@ -36,6 +38,10 @@ export interface PreviewCache {
     baseSpeed?: number
     speedPattern?: SpeedPattern
     speedVariancePct?: number
+    stepMode?: StepMode
+    customSteps?: number | null
+    cadenceOffset?: number
+    selectedIds?: string[]
     path?: Array<[number, number]>
     seed: number | null
     startAt: string

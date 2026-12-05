@@ -36,6 +36,12 @@ const router = createRouter({
       meta: { title: '模拟跑步' },
     },
     {
+      path: '/autopilot',
+      name: 'autopilot',
+      component: () => import('./pages/AutopilotPage.vue'),
+      meta: { title: '自动托管' },
+    },
+    {
       path: '/device',
       name: 'device',
       component: () => import('./pages/DevicePage.vue'),

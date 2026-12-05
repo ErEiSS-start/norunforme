@@ -29,6 +29,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'update:path', value: Array<[number, number]>): void
   (e: 'clear'): void
+  (e: 'auto-route'): void
 }>()
 
 const el = ref<HTMLDivElement | null>(null)
@@ -160,6 +161,12 @@ function initMap(): void {
       renderDraft()
       emit('update:path', drawn)
     })
+    map.on('contextmenu', (e: L.LeafletMouseEvent) => {
+      if (drawn.length > 0) {
+        e.originalEvent.preventDefault()
+        undo()
+      }
+    })
   }
 
   observer = new ResizeObserver(() => {
@@ -172,9 +179,18 @@ function clear(): void {
   layers?.clearLayers()
 }
 
+function waypointIcon(isStart: boolean): L.DivIcon {
+  return L.divIcon({
+    className: isStart ? 'tm-wp tm-wp--start' : 'tm-wp',
+    html: '<span class="tm-wp__dot"></span>',
+    iconSize: isStart ? [14, 14] : [10, 10],
+    iconAnchor: isStart ? [7, 7] : [5, 5],
+  })
+}
+
 function drawCheckpoints(target: L.LayerGroup): void {
   for (const cp of props.checkpoints) {
-    L.circleMarker([cp.lat, cp.lng], {
+    const marker = L.circleMarker([cp.lat, cp.lng], {
       radius: 7,
       color: '#ffffff',
       weight: 2,
@@ -182,7 +198,18 @@ function drawCheckpoints(target: L.LayerGroup): void {
       fillOpacity: 1,
     })
       .addTo(target)
-      .bindTooltip(`${cp.name || cp.id}${cp.hit ? ' · 已命中' : ' · 未命中'}`, { direction: 'top' })
+      .bindTooltip(
+        `${cp.name || cp.id}${cp.hit ? ' · 已命中' : ' · 未命中'}${props.drawable ? ' · 点击连入路线' : ''}`,
+        { direction: 'top' },
+      )
+    if (props.drawable) {
+      marker.on('click', (ev: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(ev)
+        drawn = [...drawn, [Number(cp.lat.toFixed(7)), Number(cp.lng.toFixed(7))]]
+        renderDraft()
+        emit('update:path', drawn)
+      })
+    }
   }
 }
 
@@ -258,20 +285,56 @@ function draw(): void {
 function renderDraft(): void {
   if (!drawLayer) return
   drawLayer.clearLayers()
-  if (drawn.length === 0) return
+  if (drawn.length === 0) {
+    lengthText.value = ''
+    return
+  }
   if (drawn.length >= 2) {
     L.polyline(drawn, { color: WAYPOINT_COLOR, weight: 3, dashArray: '6 4', opacity: 0.9 }).addTo(drawLayer as L.LayerGroup)
   }
   drawn.forEach((p, i) => {
-    L.circleMarker(p, {
-      radius: i === 0 ? 7 : 4,
-      color: '#ffffff',
-      weight: 2,
-      fillColor: i === 0 ? '#16a34a' : WAYPOINT_COLOR,
-      fillOpacity: 1,
-    })
-      .addTo(drawLayer as L.LayerGroup)
-      .bindTooltip(i === 0 ? '起点' : `第 ${i + 1} 点`, { direction: 'top' })
+    if (props.drawable) {
+      const m = L.marker(p, {
+        icon: waypointIcon(i === 0),
+        draggable: true,
+      })
+        .addTo(drawLayer as L.LayerGroup)
+        .bindTooltip(
+          i === 0
+            ? drawn.length >= 3
+              ? '起点（点击闭合 · 拖拽移动 · 右键删除）'
+              : '起点（拖拽移动 · 右键删除）'
+            : `第 ${i + 1} 点（拖拽微调 · 右键删除）`,
+          { direction: 'top' },
+        )
+      m.on('click', (ev: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(ev)
+        if (i === 0 && drawn.length >= 3) closeLoop()
+      })
+      m.on('dragend', (ev) => {
+        const ll = (ev.target as L.Marker).getLatLng()
+        drawn = drawn.map((pt, k) => (k === i ? [Number(ll.lat.toFixed(7)), Number(ll.lng.toFixed(7))] : pt))
+        renderDraft()
+        emit('update:path', drawn)
+      })
+      m.on('contextmenu', (ev: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(ev)
+        ev.originalEvent.preventDefault()
+        drawn = drawn.filter((_, k) => k !== i)
+        renderDraft()
+        emit('update:path', drawn)
+      })
+    } else {
+      L.circleMarker(p, {
+        radius: i === 0 ? 7 : 4,
+        color: '#ffffff',
+        weight: 2,
+        fillColor: i === 0 ? '#16a34a' : WAYPOINT_COLOR,
+        fillOpacity: 1,
+      })
+        .addTo(drawLayer as L.LayerGroup)
+        .bindTooltip(i === 0 ? '起点' : `第 ${i + 1} 点`, { direction: 'top' })
+    }
   })
   if (drawn.length >= 2) {
     let total = 0
@@ -360,7 +423,8 @@ defineExpose({ undo, closeLoop, clearDraft, fitAll, lengthText, setBase })
 
     <div class="tmap__toolbar">
       <template v-if="drawable">
-        <button type="button" class="tmap__btn" title="撤销上一个点" @click="undo">撤销</button>
+        <button type="button" class="tmap__btn tmap__btn--accent" title="按打卡点自动连成校园环线" @click="emit('auto-route')">自动串点</button>
+        <button type="button" class="tmap__btn" title="撤销上一个点（地图上右键也可撤销）" @click="undo">撤销</button>
         <button type="button" class="tmap__btn" title="把终点连回起点" @click="closeLoop">闭合</button>
         <button type="button" class="tmap__btn" title="清空手绘路线与已生成轨迹" @click="clearDraft(true)">清空</button>
         <button type="button" class="tmap__btn" title="缩放到全部内容" @click="fitAll">全图</button>
@@ -400,7 +464,7 @@ defineExpose({ undo, closeLoop, clearDraft, fitAll, lengthText, setBase })
       class="tmap__overlay"
       :class="checkpoints.length ? 'tmap__overlay--hint' : 'tmap__overlay--empty'"
     >
-      <span class="tmap__overlay-text">{{ drawable ? '在地图上依次点击，画出你想跑的路线' : emptyText }}</span>
+      <span class="tmap__overlay-text">{{ drawable ? '点击地图或打卡点手绘路线（节点可拖拽 · 右键撤销），或点右上角「自动串点」/ 下方「一键串点并生成」' : emptyText }}</span>
     </div>
   </div>
 </template>
@@ -454,6 +518,38 @@ defineExpose({ undo, closeLoop, clearDraft, fitAll, lengthText, setBase })
   border-color: var(--c-primary);
   color: var(--c-primary);
   background: var(--c-primary-soft);
+}
+
+.tmap__btn--accent {
+  border-color: var(--c-primary-border);
+  color: var(--c-primary);
+  background: var(--c-primary-soft);
+  font-weight: 500;
+}
+
+.tmap__btn--accent:hover {
+  border-color: var(--c-primary);
+  background: #dbeafe;
+}
+
+:deep(.tm-wp) {
+  background: transparent;
+  border: 0;
+}
+
+:deep(.tm-wp__dot) {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: #0f172a;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.35);
+  cursor: grab;
+}
+
+:deep(.tm-wp--start .tm-wp__dot) {
+  background: #16a34a;
 }
 
 .tmap__sep {

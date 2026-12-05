@@ -11,6 +11,7 @@ import {
   fmtPaceOf,
   fmtShortDateTime,
   recordStatusOf,
+  toDate,
 } from '../lib/format'
 import UiButton from '../components/ui/UiButton.vue'
 import UiCard from '../components/ui/UiCard.vue'
@@ -31,11 +32,20 @@ const loading = ref(true)
 const termsLoading = ref(true)
 const error = ref('')
 
+const brokenThumbs = ref<Record<string, boolean>>({})
+const statusFilter = ref<'all' | 'valid' | 'invalid'>('all')
+
 const rows = computed<RunRecord[]>(() => data.value?.list ?? [])
+const filteredRows = computed<RunRecord[]>(() => {
+  if (statusFilter.value === 'all') return rows.value
+  if (statusFilter.value === 'valid') return rows.value.filter((r) => Number(r.record_status) === 1)
+  return rows.value.filter((r) => Number(r.record_status) !== 1)
+})
 const totalNum = computed(() => Number(data.value?.total_num ?? 0))
 const totalPages = computed(() => Math.max(1, Math.ceil(totalNum.value / PAGE_SIZE)))
 
 const columns = [
+  { key: 'thumb', label: '缩略图', width: '64px' },
   { key: 'start_time', label: '开始时间', width: '140px' },
   { key: 'distance', label: '距离', width: '100px', align: 'right' as const },
   { key: 'used_time', label: '用时', width: '100px', align: 'right' as const },
@@ -94,7 +104,10 @@ function goPage(target: number): void {
 
 function openRecord(row: Record<string, unknown>): void {
   const id = String(row.id ?? '')
-  if (id) router.push(`/records/${id}`)
+  if (!id) return
+  const d = toDate(row.start_time)
+  const qs = d ? `?year=${d.getFullYear()}` : ''
+  router.push(`/records/${id}${qs}`)
 }
 
 onMounted(bootstrap)
@@ -114,19 +127,42 @@ onMounted(bootstrap)
 
     <UiCard flush>
       <div class="toolbar">
-        <UiField label="学期" inline>
-          <select
-            v-model="activeTerm"
-            class="sel term-select"
-            :disabled="termsLoading || !terms.length"
-            @change="onTermChange"
-          >
-            <option v-if="!terms.length" value="">暂无学期</option>
-            <option v-for="term in terms" :key="term.term_id" :value="term.term_id">
-              {{ term.term_name }}
-            </option>
-          </select>
-        </UiField>
+        <div class="toolbar__left">
+          <UiField label="学期" inline>
+            <select
+              v-model="activeTerm"
+              class="sel term-select"
+              :disabled="termsLoading || !terms.length"
+              @change="onTermChange"
+            >
+              <option v-if="!terms.length" value="">暂无学期</option>
+              <option v-for="term in terms" :key="term.term_id" :value="term.term_id">
+                {{ term.term_name }}
+              </option>
+            </select>
+          </UiField>
+
+          <div class="filter-seg" role="group" aria-label="记录状态筛选">
+            <button
+              type="button"
+              class="filter-seg__btn"
+              :class="{ 'is-active': statusFilter === 'all' }"
+              @click="statusFilter = 'all'"
+            >全部</button>
+            <button
+              type="button"
+              class="filter-seg__btn"
+              :class="{ 'is-active': statusFilter === 'valid' }"
+              @click="statusFilter = 'valid'"
+            >仅有效</button>
+            <button
+              type="button"
+              class="filter-seg__btn"
+              :class="{ 'is-active': statusFilter === 'invalid' }"
+              @click="statusFilter = 'invalid'"
+            >仅无效</button>
+          </div>
+        </div>
 
         <div class="summary">
           <div class="summary__item">
@@ -168,11 +204,22 @@ onMounted(bootstrap)
       <UiTable
         v-else
         :columns="columns"
-        :rows="rows"
+        :rows="filteredRows"
         clickable
-        empty-text="该学期没有跑步记录"
+        :empty-text="statusFilter !== 'all' && rows.length > 0 ? '当前页没有符合筛选状态的记录，可翻页或切回「全部」' : '该学期没有跑步记录'"
         @row-click="openRecord"
       >
+        <template #cell-thumb="{ row }">
+          <img
+            v-if="row.file_img && !brokenThumbs[String(row.id)]"
+            :src="String(row.file_img)"
+            alt="记录缩略图"
+            class="row-thumb"
+            loading="lazy"
+            @error="brokenThumbs[String(row.id)] = true"
+          />
+          <span v-else class="row-thumb row-thumb--empty">无图</span>
+        </template>
         <template #cell-start_time="{ value }">
           <span class="cell-muted">{{ fmtShortDateTime(value) }}</span>
         </template>
@@ -219,6 +266,40 @@ onMounted(bootstrap)
   gap: 24px;
   padding: 14px 16px;
   flex-wrap: wrap;
+}
+
+.toolbar__left {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.filter-seg {
+  display: inline-grid;
+  grid-template-columns: repeat(3, auto);
+  padding: 2px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-sm);
+  background: var(--c-surface-2);
+}
+
+.filter-seg__btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--c-text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.filter-seg__btn.is-active {
+  background: var(--c-surface);
+  color: var(--c-primary);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 
 .term-select {
@@ -297,6 +378,24 @@ onMounted(bootstrap)
 .pager__controls {
   display: flex;
   gap: 8px;
+}
+
+.row-thumb {
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  object-fit: cover;
+  display: block;
+  border: 1px solid var(--c-border);
+  background: #f4f3ef;
+}
+
+.row-thumb--empty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: var(--c-text-3);
 }
 
 @media (max-width: 1024px) {

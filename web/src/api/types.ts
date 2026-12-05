@@ -127,8 +127,10 @@ export interface RunRecord {
   distance: number
   used_time: number
   record_status: number
+  error_type?: number
   run_score: number
   title: string
+  file_img?: string
 }
 
 export interface RecordPage {
@@ -195,19 +197,47 @@ export interface RecordRaw {
   start_time?: string
   end_time?: string
   distance?: number
+  time?: number | string
   used_time?: number
   record_status?: number
   run_score?: number
-  step_num?: number
+  step_num?: number | string
+  step_info?: { interval?: number; list?: number[] } | null
   title?: string
   run_zone_name?: string
   record_failed_reason?: string
   [k: string]: unknown
 }
 
+export interface RecordThumbnailInfo {
+  objectKey: string
+  publicUrl: string
+  source?: string
+}
+
 export interface RecordDetail {
   record: RecordRaw
   track: TrackBlock
+  thumbnail?: RecordThumbnailInfo | null
+}
+
+export interface OverwriteThumbnailRequest {
+  mode: ImageMode
+  customFileImg?: string
+  objectKey?: string
+  yearNum?: number
+}
+
+export interface OverwriteThumbnailResponse {
+  replaced: boolean
+  mode: ImageMode
+  objectKey: string
+  source: string
+  publicUrl: string
+  cacheBustUrl: string
+  status: number
+  bytes: number
+  previewDataUrl: string
 }
 
 export interface ZoneInfo {
@@ -241,6 +271,38 @@ export interface ZonePayload {
 }
 
 export type SpeedPattern = 'steady' | 'smooth' | 'intervals'
+export type ImageMode = 'auto' | 'custom'
+export type StepMode = 'auto' | 'custom' | 'zero'
+
+export interface StepInfoPayload {
+  interval: number
+  list: number[]
+}
+
+export interface StepPlan {
+  mode: StepMode
+  stepNum: number
+  stepInfo: StepInfoPayload
+  cadenceSeries: number[]
+  bucketSeconds: number[]
+  cadenceOffset: number
+  avgCadence: number
+  minCadence: number
+  maxCadence: number
+  avgStrideM: number
+  realism: 'natural' | 'playful' | 'zero'
+  note: string
+}
+
+export interface ThumbnailPreviewResponse {
+  dataUrl: string
+  bytes: number
+  width: number
+  height: number
+  zoom: number
+  tilesOk: number
+  tilesTotal: number
+}
 
 export interface PreviewRequest {
   targetKm: number
@@ -248,6 +310,9 @@ export interface PreviewRequest {
   baseSpeed?: number
   speedPattern?: SpeedPattern
   speedVariancePct?: number
+  stepMode?: StepMode
+  customSteps?: number | null
+  cadenceOffset?: number
   seed: number | null
   startAt: string
   startMode?: 'now' | 'at'
@@ -271,9 +336,11 @@ export interface TimeCheck {
 
 export interface PreviewResponse extends TrackBlock {
   verdict: Verdict
+  seed?: number
   baseSpeed?: number
   speedPattern?: SpeedPattern
   speedVariancePct?: number
+  stepPlan?: StepPlan
   timeCheck?: TimeCheck
   mode?: 'manual'
   pinned?: Array<{ id: string; idx: number; geoDist: number }>
@@ -305,12 +372,18 @@ export interface SubmittedTrackSummary {
   maxSpeed: number
   stats: TrackStats
   pointCount: number
+  stepMode?: StepMode
+  stepNum?: number
+  avgCadence?: number
+  imageMode?: ImageMode
+  imageNote?: string
 }
 
 export interface SubmitStatus {
   state: 'running' | 'done' | 'failed'
   steps: SubmitStep[]
   verdict: Verdict
+  recordId?: string
   submittedTrack?: SubmittedTrackSummary | null
 }
 
@@ -399,4 +472,89 @@ export interface DeviceRunCreated {
 export interface HealthInfo {
   ok: boolean
   version: string
+}
+
+export interface AutopilotRadarConfig {
+  enabled: boolean
+  startDate: string
+  probeWindowStart: string
+  probeWindowEnd: string
+  minGapMinutes: number
+  probeFrequency: 'every_day' | 'every_2_days'
+}
+
+export interface AutopilotConfig {
+  enabled: boolean
+  windowStart: string
+  windowEnd: string
+  catchUpDeadline: string
+  goalValidRuns: number
+  endDate: string
+  minKm: number
+  maxKm: number
+  minSpeed: number
+  maxSpeed: number
+  patterns: SpeedPattern[]
+  stepStyle: 'auto' | 'stealth_lucky'
+  autoRefreshSession: boolean
+  radar: AutopilotRadarConfig
+}
+
+export interface AutopilotDayPlan {
+  dateKey: string
+  primaryMinute: number
+  primaryClock: string
+  primaryDone: boolean
+  primaryRecordId: string
+  primaryNote: string
+  radarMinute: number
+  radarClock: string
+  radarDone: boolean
+  radarRecordId: string
+  radarNote: string
+}
+
+export interface AutopilotQuotaSnapshot {
+  checkedAt: string
+  totalValidRuns: number | null
+  totalValidKm: number | null
+  todayValidCount: number
+  todayTotalCount: number
+  lastTodayEndTs: number
+  zoneName: string
+  openWindow: string
+  explicitDailyMax: number | null
+}
+
+export interface AutopilotLogItem {
+  id: string
+  at: string
+  level: 'info' | 'ok' | 'warn' | 'err'
+  tag: string
+  msg: string
+  recordId?: string
+}
+
+export interface AutopilotRadarState {
+  detectedOpen: boolean
+  lastProbedDate: string
+  passiveMultiHint: string
+  lastRuleCheckAt: string
+}
+
+export interface AutopilotStatus {
+  config: AutopilotConfig
+  radarState: AutopilotRadarState
+  todayPlan: AutopilotDayPlan
+  quotaSnapshot: AutopilotQuotaSnapshot
+  logs: AutopilotLogItem[]
+  running: boolean
+  activeJobId: string
+  port: number
+}
+
+export interface StartupScriptInfo {
+  filename: string
+  content: string
+  startupFolderHint: string
 }

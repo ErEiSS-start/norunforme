@@ -184,16 +184,32 @@ export function fmtWindowValue(v: unknown): string {
 
 export type Tone = 'neutral' | 'primary' | 'success' | 'warning' | 'danger'
 
-export function recordStatusOf(v: unknown): { text: string; tone: Tone } {
+export function isPositiveRecordReason(reason: unknown): boolean {
+  const s = String(reason ?? '').trim()
+  if (!s) return false
+  if (/无效|不计入|未计入|失败|异常|作弊|未达标|未通过|驳回|超速|过慢|过短|不足|上限|不符|才有效|仅有效/.test(s)) {
+    return false
+  }
+  return /(?:自动|手动|人工|系统)?确认有效|有效成绩|审核通过|申诉通过|已有效|^有效$/.test(s)
+}
+
+export function recordStatusOf(
+  v: unknown,
+  failedReason?: unknown,
+  isDetail = false,
+): { text: string; tone: Tone } {
+  const reason = String(failedReason ?? '').trim()
+  const n = num(v)
+  if (n === 1) return { text: '有效', tone: 'success' }
+  if (isPositiveRecordReason(reason)) return { text: '有效', tone: 'success' }
+  if (reason) return { text: '无效', tone: 'danger' }
   if (typeof v === 'string' && !/^-?\d+$/.test(v.trim())) {
     const s = v.trim().toLowerCase()
     if (['valid', 'ok', 'pass', 'success'].includes(s)) return { text: '有效', tone: 'success' }
     if (['pending', 'review', 'wait', 'audit'].includes(s)) return { text: '待审', tone: 'warning' }
     if (s) return { text: '无效', tone: 'danger' }
   }
-  const n = num(v)
-  if (n === 1) return { text: '有效', tone: 'success' }
-  if (n === 0) return { text: '待审', tone: 'warning' }
+  if (n === 0) return isDetail ? { text: '无效', tone: 'danger' } : { text: '待审', tone: 'warning' }
   if (n === null) return { text: '未知', tone: 'neutral' }
   return { text: '无效', tone: 'danger' }
 }

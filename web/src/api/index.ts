@@ -7,7 +7,10 @@ import type {
   FridaDetail,
 //⁠​‌‌‌​​‌‌‍​‌‌​‌​​‌‍​‌‌​​‌‌‌‍​​‌​‌‌‌‌‍​​‌‌​​​‌‍​‌‌‌‌‌​​‍​​‌‌‌​​‌‍​​‌‌‌​​​‍​​‌‌​‌​‌‍​‌‌​​‌​​‍​​‌‌​‌‌​‍​‌‌​​‌‌​‍​‌‌​​‌​​‍​‌‌​​‌​‌‍​​‌‌​‌​‌‍​​‌‌‌​​‌‍​‌‌​​​‌​‍​​‌‌​‌‌​‍​​‌‌​‌​‌‍​​‌‌‌​​​‍​​‌‌‌​​​‍​​‌‌​​‌‌‍⁣
   HealthInfo,
+  ImageMode,
   MetaInfo,
+  OverwriteThumbnailRequest,
+  OverwriteThumbnailResponse,
   PreviewRequest,
   PreviewResponse,
   RecordDetail,
@@ -18,10 +21,14 @@ import type {
   SubmitStatus,
   SubmittedTrackSummary,
   Term,
+  ThumbnailPreviewResponse,
   TokenScanResult,
   TrackPointDTO,
   TrackCheckpoint,
   ZonePayload,
+  AutopilotConfig,
+  AutopilotStatus,
+  StartupScriptInfo,
 } from './types'
 
 export { ApiError, errorHint, errorText } from './http'
@@ -112,6 +119,17 @@ export function fetchRecordDetail(id: string, yearNum?: number): Promise<ApiResu
   return get<RecordDetail>(`/api/records/${encodeURIComponent(id)}${qs}`)
 }
 
+export function overwriteRecordThumbnail(
+  id: string,
+  body: OverwriteThumbnailRequest,
+): Promise<ApiResult<OverwriteThumbnailResponse>> {
+  return post<OverwriteThumbnailResponse>(
+    `/api/records/${encodeURIComponent(id)}/thumbnail`,
+    body,
+    { timeout: 45000 },
+  )
+}
+
 export function fetchZone(): Promise<ApiResult<ZonePayload>> {
   return get<ZonePayload>('/api/zone')
 }
@@ -120,15 +138,27 @@ export function previewTrack(body: PreviewRequest): Promise<ApiResult<PreviewRes
   return post<PreviewResponse>('/api/track/preview', body, { timeout: 30000 })
 }
 
+export function previewThumbnail(body: {
+  points: TrackPointDTO[]
+  checkpoints?: TrackCheckpoint[]
+  width?: number
+  height?: number
+}): Promise<ApiResult<ThumbnailPreviewResponse>> {
+  return post<ThumbnailPreviewResponse>('/api/track/thumbnail', body, { timeout: 25000 })
+}
+
 export interface SubmitBody {
   points: TrackPointDTO[]
   checkpoints: TrackCheckpoint[]
   meta: Record<string, unknown>
+  imageMode?: ImageMode
+  customFileImg?: string
+  customRecordImg?: string
   submittedTrack?: SubmittedTrackSummary
 }
 
 export function submitTrack(body: SubmitBody): Promise<ApiResult<SubmitCreated>> {
-  return post<SubmitCreated>('/api/submit', body, { timeout: 30000 })
+  return post<SubmitCreated>('/api/submit', body, { timeout: 60000 })
 }
 
 export function fetchSubmit(id: string): Promise<ApiResult<SubmitStatus>> {
@@ -176,4 +206,24 @@ export function fetchHealth(): Promise<ApiResult<HealthInfo>> {
 
 export function fetchMeta(): Promise<ApiResult<MetaInfo>> {
   return get<MetaInfo>('/api/meta', { timeout: 5000 })
+}
+
+export function fetchAutopilot(): Promise<ApiResult<AutopilotStatus>> {
+  return get<AutopilotStatus>('/api/autopilot', { timeout: 8000 })
+}
+
+export function saveAutopilotConfig(
+  body: Partial<AutopilotConfig>,
+): Promise<ApiResult<AutopilotStatus>> {
+  return post<AutopilotStatus>('/api/autopilot/config', body, { timeout: 10000 })
+}
+
+export function triggerAutopilot(
+  mode: 'check_rules' | 'daily' | 'radar_probe',
+): Promise<ApiResult<AutopilotStatus>> {
+  return post<AutopilotStatus>('/api/autopilot/trigger', { mode }, { timeout: 30000 })
+}
+
+export function fetchStartupScript(): Promise<ApiResult<StartupScriptInfo>> {
+  return get<StartupScriptInfo>('/api/autopilot/startup-script', { timeout: 5000 })
 }

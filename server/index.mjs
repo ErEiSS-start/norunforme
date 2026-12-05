@@ -15,7 +15,11 @@ import { analyzeStats, diagnose, verdictOf, meters } from './lib/sim.mjs'
 import { clockOf, planTiming, resolveStart } from './lib/timing.mjs'
 import { simulateAlong, weaveCheckpoints } from './lib/pathsim.mjs'
 import { buildRunTrack, normalizeSpeedPattern } from './lib/runtrack.mjs'
-import { createJob, jobs } from './lib/submit.mjs'
+import { renderMapThumbnail } from './lib/mapshot.mjs'
+import { resolveRecordImageInfo, overwriteRecordThumbnail, extractImageFromRecordObj } from './lib/record-image.mjs'
+import { buildStepPlan } from './lib/steps.mjs'
+import { createJob, jobs, keyedWithFingerprintRepair } from './lib/submit.mjs'
+import * as autopilot from './lib/autopilot.mjs'
 import * as device from './lib/device.mjs'
 import { resolveRunZone, isVersionGate } from './lib/zone.mjs'
 import { loginFromDevice, verifySession, hydrate, deviceIdCandidates, findAppUuids, refreshSession } from '../scripts/lib/auth.mjs'
@@ -72,9 +76,34 @@ function json (res, body, status = 200) {
 }
 function readBody (req) {
   return new Promise((resolve) => {
-    let b = ''
-    req.on('data', (c) => { b += c; if (b.length > 8e6) req.destroy() })
-    req.on('end', () => { try { resolve(b ? JSON.parse(b) : {}) } catch { resolve({}) } })
+    let settled = false
+    const done = (val) => {
+      if (settled) return
+      settled = true
+      resolve(val)
+    }
+    const chunks = []
+    let bytes = 0
+    req.on('data', (c) => {
+      if (settled) return
+      bytes += c.length
+      if (bytes > 25e6) {
+        done({})
+        req.destroy()
+        return
+      }
+      chunks.push(c)
+    })
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8')
+        done(text ? JSON.parse(text) : {})
+      } catch {
+        done({})
+      }
+    })
+    req.on('error', () => done({}))
+    req.on('close', () => done({}))
   })
 }
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.ico': 'image/x-icon' }
@@ -118,6 +147,10 @@ function serveStatic (req, res, pathname) {
     if (!cached) {
       const text = buf.toString('utf8')
       cached = Buffer.from(hasMarks(text) ? text : injectAsset(rel, text), 'utf8')
+      if (ASSET_CACHE.size >= 64) {
+        const oldest = ASSET_CACHE.keys().next().value
+        if (oldest !== undefined) ASSET_CACHE.delete(oldest)
+      }
       ASSET_CACHE.set(key, cached)
     }
     buf = cached
@@ -615,13 +648,27 @@ const server = http.createServer(async (req, res) => {
       const r = await c.terms()
       if (r.status !== 1) return failUpstream(res, r, c)
       const list = (r.dec || []).map((t) => ({ term_id: String(t.term_id ?? t.id ?? ''), term_name: String(t.term_name ?? t.name ?? ''), status: String(t.status ?? '') }))
+      if (!list.length) {
+        const cy = new Date().getFullYear()
+        return ok(res, [
+          { term_id: `year:${cy}`, term_name: `${cy} 年度记录`, status: '1' },
+          { term_id: `year:${cy - 1}`, term_name: `${cy - 1} 年度记录`, status: '0' },
+        ])
+      }
       return ok(res, list)
     }
     if (p === '/api/records') {
       const c = await ensureAuth(res); if (!c) return
       const termId = url.searchParams.get('term_id') || ''
       const page = num(url.searchParams.get('page'), 1)
-      const r = await c.records(termId, page)
+      const yearArg = num(url.searchParams.get('year'), new Date().getFullYear())
+      const r = (!termId || termId.startsWith('year:'))
+        ? await c.plain('Run2/allRecordList', {
+            visit_uid: c.s.uid,
+            year: termId.startsWith('year:') ? num(termId.slice(5), yearArg) : yearArg,
+            page,
+          })
+        : await c.records(termId, page)
       if (r.status !== 1) return failUpstream(res, r, c)
       const d = r.dec || {}
       return ok(res, {
@@ -636,28 +683,87 @@ const server = http.createServer(async (req, res) => {
           distance: num(x.distance),
           used_time: num(x.used_time ?? x.time),
           record_status: num(x.record_status),
+          error_type: num(x.error_type, 0),
           run_score: num(x.run_score),
           title: String(x.title ?? x.run_zone_name ?? ''),
+          file_img: extractImageFromRecordObj(x)?.publicUrl || '',
         })),
       })
     }
-    if (p.startsWith('/api/records/')) {
+    if (p.startsWith('/api/records/') && p.endsWith('/thumbnail') && req.method === 'POST') {
       const c = await ensureAuth(res); if (!c) return
-      const id = decodeURIComponent(p.slice('/api/records/'.length))
-      const yearNum = num(url.searchParams.get('year_num'), new Date().getFullYear())
-      const r = await c.recordDetail(id, yearNum)
+      const id = decodeURIComponent(p.slice('/api/records/'.length, -'/thumbnail'.length))
+      const b = await readBody(req)
+      const preferredYear = num(b.yearNum ?? url.searchParams.get('year_num'), new Date().getFullYear())
+      const { r, yearUsed } = await fetchRecordDetailWithYearFallback(c, id, preferredYear)
       if (r.status !== 1) return failUpstream(res, r, c)
       const d = r.dec || {}
       let points = []
       try { points = await loadRecordTrack(d) } catch { points = [] }
-      const stats = analyzeStats(points, 1800)
-      const checkpoints = (d.point_list || []).map((x) => {
-        const [lat, lng] = String(x.jingwei || '0,0').split(',').map(Number)
-        return { id: String(x.id ?? x.point_id ?? ''), lat, lng, name: String(x.address ?? x.name ?? ''), hit: true }
-      })
+      const checkpoints = parseRecordCheckpoints(d.point_list)
+      try {
+        let curClient = c
+        const result = await overwriteRecordThumbnail({
+          client: curClient,
+          getSts: async () => {
+            const out = await keyedWithFingerprintRepair(curClient, store.load(), { mod: 'report/getOssSts' })
+            curClient = out.client
+            const sr = out.r
+            if (!sr || sr.status !== 1 || !sr.dec) {
+              const e = new Error(`获取 OSS 临时上传凭证失败：status=${sr?.status ?? -1} ${sr?.info || ''}`)
+              e.code = 'STS_FAILED'
+              throw e
+            }
+            return sr.dec
+          },
+          recordId: id,
+          yearNum: yearUsed,
+          detailDec: d,
+          points,
+          checkpoints,
+          mode: b.mode === 'custom' ? 'custom' : 'auto',
+          customFileImg: b.customFileImg || '',
+          manualObjectKey: b.objectKey || '',
+        })
+        return ok(res, result)
+      } catch (e) {
+        return fail(res, e.code || 'OVERWRITE_FAILED', e.message || String(e), e.hint || '')
+      }
+    }
+    if (p.startsWith('/api/records/')) {
+      const c = await ensureAuth(res); if (!c) return
+      const id = decodeURIComponent(p.slice('/api/records/'.length))
+      const preferredYear = num(url.searchParams.get('year_num'), new Date().getFullYear())
+      const { r, yearUsed } = await fetchRecordDetailWithYearFallback(c, id, preferredYear)
+      if (r.status !== 1) return failUpstream(res, r, c)
+      const d = r.dec || {}
+      let points = []
+      try { points = await loadRecordTrack(d) } catch { points = [] }
+      const recTimeSec = num(d.time ?? d.used_time, 0)
+      const recDistKm = num(d.distance, 0)
+      const estIntervalMs = points.length > 1 && recTimeSec > 0
+        ? Math.max(200, Math.min(15000, Math.round((recTimeSec * 1000) / (points.length - 1))))
+        : 1800
+      const rawStats = analyzeStats(points, estIntervalMs)
+      const stats = {
+        ...rawStats,
+        ...(recDistKm > 0 ? { distanceKm: recDistKm } : {}),
+        ...(recTimeSec > 0 ? { durationSec: Math.round(recTimeSec) } : {}),
+        ...(recDistKm > 0 && recTimeSec > 0
+          ? {
+              paceSecPerKm: Math.round(recTimeSec / recDistKm),
+              avgSpeed: points.length < 2 ? +((recDistKm * 1000) / recTimeSec).toFixed(2) : rawStats.avgSpeed,
+            }
+          : {}),
+      }
+      const checkpoints = parseRecordCheckpoints(d.point_list)
+      const imgInfo = await resolveRecordImageInfo(c, id, yearUsed, d).catch(() => null)
       return ok(res, {
         record: d,
         track: { points, checkpoints, stats, diagnostics: diagnose(stats, null) },
+        thumbnail: imgInfo
+          ? { objectKey: imgInfo.objectKey, publicUrl: imgInfo.publicUrl, source: imgInfo.source }
+          : null,
       })
     }
 
@@ -758,6 +864,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       const wantIds = Array.isArray(b.mustHit) && b.mustHit.length ? b.mustHit.map(String) : null
+      const resolvedSeed = (b.seed !== null && b.seed !== undefined && b.seed !== '' && Number.isFinite(Number(b.seed)))
+        ? ((Math.round(Number(b.seed)) >>> 0) || 1)
+        : crypto.randomInt(100000, 999999)
 
       const built = buildRunTrack({
         path,
@@ -770,7 +879,7 @@ const server = http.createServer(async (req, res) => {
         intervalMs: 1800,
         noisePct,
         dwellFrames: 6,
-        seed: b.seed || undefined,
+        seed: resolvedSeed,
       })
 
       const HIT_M = Math.max(1, Math.min(5, num(b.hitRadius, 2)))
@@ -801,6 +910,16 @@ const server = http.createServer(async (req, res) => {
       const pinned = built.hits.map((h) => ({ id: h.id, idx: h.index, geoDist: 0 }))
 
       const usedTime = Math.max(60, Number(stats.durationSec || Math.round((built.frames.length - 1) * 1.8)))
+      const stepPlan = buildStepPlan({
+        points: built.frames,
+        intervalMs: built.intervalMs || 1800,
+        usedTime,
+        distanceKm: stats.distanceKm,
+        stepMode: b.stepMode,
+        customSteps: b.customSteps,
+        cadenceOffset: b.cadenceOffset,
+        seed: resolvedSeed,
+      })
       const start = resolveStart({ meta: b, usedTime, nowTs: nowSec })
       const timing = planTiming({
         wantedTs: start.wantedTs,
@@ -837,6 +956,8 @@ const server = http.createServer(async (req, res) => {
         baseSpeed: built.baseSpeed,
         speedPattern: built.speedPattern,
         speedVariancePct: built.speedVariancePct,
+        seed: resolvedSeed,
+        stepPlan,
         timeCheck,
         diagnostics,
         verdict,
@@ -844,6 +965,31 @@ const server = http.createServer(async (req, res) => {
         hitCount: hitCps.length,
       })
 
+    }
+
+    if (p === '/api/track/thumbnail' && req.method === 'POST') {
+      const b = await readBody(req)
+      if (!Array.isArray(b.points) || b.points.length < 2) {
+        return fail(res, 'BAD_REQUEST', '轨迹点不足，请先生成轨迹后再预览缩略图')
+      }
+      const w = Math.min(640, Math.max(240, num(b.width, 420)))
+      const h = Math.min(640, Math.max(240, num(b.height, 420)))
+      const shot = await renderMapThumbnail({
+        points: b.points,
+        checkpoints: Array.isArray(b.checkpoints) ? b.checkpoints : [],
+        width: w,
+        height: h,
+      })
+      if (!shot || !shot.buffer) return fail(res, 'RENDER_FAILED', '缩略图合成失败')
+      return ok(res, {
+        dataUrl: `data:image/png;base64,${shot.buffer.toString('base64')}`,
+        bytes: shot.buffer.length,
+        width: shot.width,
+        height: shot.height,
+        zoom: shot.zoom,
+        tilesOk: shot.tilesOk,
+        tilesTotal: shot.tilesTotal,
+      })
     }
 
     if (p === '/api/submit' && req.method === 'POST') {
@@ -858,6 +1004,26 @@ const server = http.createServer(async (req, res) => {
       const job = jobs.get(id)
       if (!job) return fail(res, 'NOT_FOUND', '提交任务不存在')
       return ok(res, job.toJSON())
+    }
+
+    if (p === '/api/autopilot' && req.method === 'GET') {
+      return ok(res, autopilot.getStatus(PORT))
+    }
+    if (p === '/api/autopilot/config' && req.method === 'POST') {
+      const b = await readBody(req)
+      return ok(res, autopilot.updateConfig(b, PORT))
+    }
+    if (p === '/api/autopilot/trigger' && req.method === 'POST') {
+      const b = await readBody(req)
+      try {
+        const r = await autopilot.triggerManual(String(b.mode || 'check_rules'), PORT)
+        return ok(res, r)
+      } catch (e) {
+        return fail(res, e.code || 'AUTOPILOT_ERROR', e.message || String(e))
+      }
+    }
+    if (p === '/api/autopilot/startup-script' && req.method === 'GET') {
+      return ok(res, autopilot.buildStartupScript(PORT))
     }
 
     if (p === '/api/device/status') {
@@ -919,6 +1085,46 @@ const server = http.createServer(async (req, res) => {
   }
 })
 
+async function fetchRecordDetailWithYearFallback (c, id, preferredYear) {
+  const cur = new Date().getFullYear()
+  const years = [...new Set([preferredYear, cur, preferredYear - 1, preferredYear - 2].filter((y) => y >= 2018 && y <= cur + 1))]
+  let firstRes = null
+  for (const y of years) {
+    const r = await c.recordDetail(id, y)
+    if (!firstRes) firstRes = { r, yearUsed: y }
+    if (r.status === 1 && r.dec && Object.keys(r.dec).length > 0) {
+      return { r, yearUsed: y }
+    }
+    if (r.status !== 1) return { r, yearUsed: y }
+  }
+  return firstRes || { r: { status: 0, info: '空结果' }, yearUsed: preferredYear }
+}
+
+function parseRecordCheckpoints (list) {
+  return (list || [])
+    .map((x) => {
+      let lat = NaN
+      let lng = NaN
+      if (x && x.jingwei) {
+        const parts = String(x.jingwei).split(',').map(Number)
+        lat = parts[0]
+        lng = parts[1]
+      }
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
+        lat = Number(x?.latitude ?? x?.lat)
+        lng = Number(x?.longtitude ?? x?.longitude ?? x?.lng)
+      }
+      return {
+        id: String(x?.id ?? x?.point_id ?? ''),
+        lat,
+        lng,
+        name: String(x?.address ?? x?.point_name ?? x?.name ?? ''),
+        hit: true,
+      }
+    })
+    .filter((c) => Number.isFinite(c.lat) && Number.isFinite(c.lng) && !(c.lat === 0 && c.lng === 0))
+}
+
 async function loadRecordTrack (detail) {
   const url = detail.file || detail.track_url || detail.run_record_url
   if (!url) return []
@@ -950,4 +1156,5 @@ server.listen(PORT, HOST, () => {
   } else {
     console.log('[lepao] 校验: 与记录不一致')
   }
+  autopilot.startDaemon()
 })

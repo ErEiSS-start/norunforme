@@ -1,7 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { LepaoClient } from './lp-client.mjs'
 import { ossPut, packTrackFile, callbackHeader, RUN_RECORD_PREFIX } from './oss.mjs'
-import { renderMapThumbnail } from './mapshot.mjs'
+import { renderMapThumbnail, parseCustomImage } from './mapshot.mjs'
+import { saveSubmittedImage } from './record-image.mjs'
+import { buildStepPlan } from './steps.mjs'
 import { analyzeStats, diagnose, verdictOf } from './sim.mjs'
 import { load, save } from './session.mjs'
 import { repairKeyedFingerprint } from '../../scripts/lib/auth.mjs'
@@ -46,6 +48,7 @@ export class SubmitJob {
     this.state = 'running'
     this.steps = []
     this.verdict = { pass: false, reasons: [] }
+    this.recordId = ''
     this.createdAt = Date.now()
   }
 
@@ -194,6 +197,19 @@ export class SubmitJob {
 
     const nowTs = Math.floor(Date.now() / 1000)
     const usedTime = Math.max(60, Number(stats.durationSec || Math.round((pts.length - 1) * (intervalMs / 1000))))
+    const stepPlan = buildStepPlan({
+      points: pts,
+      intervalMs,
+      usedTime,
+      distanceKm: stats.distanceKm,
+      stepMode: meta.stepMode,
+      customSteps: meta.customSteps,
+      cadenceOffset: meta.cadenceOffset,
+      seed: meta.seed ?? null,
+    })
+    this.submittedTrack.stepMode = stepPlan.mode
+    this.submittedTrack.stepNum = stepPlan.stepNum
+    this.submittedTrack.avgCadence = stepPlan.avgCadence
     const start = resolveStart({ meta, usedTime, nowTs })
     const timing = planTiming({
       wantedTs: start.wantedTs,
@@ -236,18 +252,19 @@ export class SubmitJob {
       .map((c) => ({ c, at: passAt(Number(c.lat), Number(c.lng)) }))
       .filter((x) => x.at >= 0)
       .sort((a, b) => a.at - b.at)
+    const targetCount = Math.min(20, Math.max(need, candidates.length))
     const picked = []
     const minGapFrames = Math.round(60 / (intervalMs / 1000))
     for (const x of candidates) {
-      if (picked.length >= need) break
+      if (picked.length >= targetCount) break
       if (picked.some((y) => Math.abs(y.at - x.at) < minGapFrames)) continue
       picked.push(x)
     }
     for (const x of candidates) {
-      if (picked.length >= need) break
+      if (picked.length >= targetCount) break
       if (!picked.includes(x)) picked.push(x)
     }
-    const planned = (picked.length >= 2 ? picked : candidates).map((x) => x.c).slice(0, need)
+    const planned = (picked.length >= 2 ? picked : candidates).map((x) => x.c).slice(0, targetCount)
     let runStr = ''
     const okTime = await this.step('time', '服务端时间校准 + 会话握手（getTimestampV278）', async () => {
       const r = await client.handshake({
@@ -271,7 +288,7 @@ export class SubmitJob {
         let last = ''
         for (let i = 0; i < count; i++) {
           const p = pts[Math.min(pts.length - 1, i * stride)]
-          const hitIds = planned.map((c) => c.id).slice(0, 2).join(',')
+          const hitIds = planned.map((c) => c.id).join(',')
           const r = await client.setLocation({
             lat: p.a, lng: p.o, gameId: Number(rules?.zoneId || 1), pointIds: i === count - 1 ? hitIds : '',
           })
@@ -298,9 +315,19 @@ export class SubmitJob {
     const dImg = new Date(endTs * 1000)
     const imgDay = `${dImg.getFullYear()}-${pad2(dImg.getMonth() + 1)}-${pad2(dImg.getDate())}`
     const shotSeg = String(100 + Math.floor(Math.random() * 800))
-    const fileImg = `Public/Upload/pic/run_photo_screenshotImage/${imgDay}/${shotSeg}/${randomUUID()}.png`
+    const imageMode = this.payload.imageMode === 'custom' ? 'custom' : 'auto'
+    let fileImg = `Public/Upload/pic/run_photo_screenshotImage/${imgDay}/${shotSeg}/${randomUUID()}.png`
+    let recordImg = ''
 
-    const okOss = await this.step('oss', '轨迹与地图缩略图上传 OSS（getOssSts + PUT）', async () => {
+    const uploadImageToOss = async (sts, cb, objectKey, buffer, mime) => {
+      let rUp = await ossPut(sts, objectKey, buffer, mime, cb)
+      if (!rUp.ok && cb) {
+        rUp = await ossPut(sts, objectKey, buffer, mime, '')
+      }
+      return rUp
+    }
+
+    const okOss = await this.step('oss', '轨迹与缩略图上传 OSS（getOssSts + PUT）', async () => {
       const r = await client.keyed('report/getOssSts')
       if (r.status !== 1 || !r.dec) throw new Error(`STS 获取失败 status=${r.status} ${r.info || ''}`)
       const sts = r.dec
@@ -312,20 +339,45 @@ export class SubmitJob {
       if (!up.ok) throw new Error(`PUT ${up.status} ${up.body || ''}`)
 
       let imgNote = '缩略图跳过'
-      const shot = await renderMapThumbnail({
-        points: pts,
-        checkpoints: planned.length ? planned : cps.filter((c) => c.hit),
-      }).catch(() => null)
-      if (shot && shot.buffer) {
-        let imgUp = await ossPut(sts, fileImg, shot.buffer, 'image/png', cb)
-        if (!imgUp.ok && cb) {
-          imgUp = await ossPut(sts, fileImg, shot.buffer, 'image/png', '')
+      if (imageMode === 'custom') {
+        const customParsed = parseCustomImage(this.payload.customFileImg)
+        if (!customParsed) {
+          throw new Error('选择了自定义缩略图，但未收到有效的 PNG/JPG 图片数据，请重新选择图片')
         }
-        imgNote = imgUp.ok
-          ? `缩略图 ${(shot.buffer.length / 1024).toFixed(1)} KB（瓦片 ${shot.tilesOk}/${shot.tilesTotal}）`
-          : `缩略图未落盘(${imgUp.status})`
+        fileImg = `Public/Upload/pic/run_photo_screenshotImage/${imgDay}/${shotSeg}/${randomUUID()}.${customParsed.ext}`
+        const imgUp = await uploadImageToOss(sts, cb, fileImg, customParsed.buffer, customParsed.mime)
+        if (!imgUp.ok) {
+          throw new Error(`自定义缩略图上传 OSS 失败：HTTP ${imgUp.status} ${imgUp.body || ''}`)
+        }
+        imgNote = `自定义缩略图 ${(customParsed.buffer.length / 1024).toFixed(1)} KB (${customParsed.ext.toUpperCase()})`
+      } else {
+        const shot = await renderMapThumbnail({
+          points: pts,
+          checkpoints: planned.length ? planned : cps.filter((c) => c.hit),
+        }).catch(() => null)
+        if (shot && shot.buffer) {
+          const imgUp = await uploadImageToOss(sts, cb, fileImg, shot.buffer, 'image/png')
+          imgNote = imgUp.ok
+            ? `自动合成缩略图 ${(shot.buffer.length / 1024).toFixed(1)} KB（瓦片 ${shot.tilesOk}/${shot.tilesTotal}）`
+            : `缩略图未落盘(${imgUp.status})`
+        }
       }
 
+      if (this.payload.customRecordImg) {
+        const recParsed = parseCustomImage(this.payload.customRecordImg)
+        if (!recParsed) {
+          throw new Error('附加运动照片格式无效（仅支持 PNG/JPG），请重新选择或移除')
+        }
+        recordImg = `Public/Upload/pic/run_photo/${imgDay}/${shotSeg}/${randomUUID()}.${recParsed.ext}`
+        const recUp = await uploadImageToOss(sts, cb, recordImg, recParsed.buffer, recParsed.mime)
+        if (!recUp.ok) {
+          throw new Error(`附加运动照片上传 OSS 失败：HTTP ${recUp.status} ${recUp.body || ''}`)
+        }
+        imgNote += ` + 运动照片 ${(recParsed.buffer.length / 1024).toFixed(1)} KB`
+      }
+
+      this.submittedTrack.imageMode = imageMode
+      this.submittedTrack.imageNote = imgNote
       const speedSpan = `${this.submittedTrack.minSpeed}~${this.submittedTrack.maxSpeed} m/s`
       return `轨迹 ${(body.length / 1024).toFixed(1)} KB（${pts.length} 点 · 速度 ${speedSpan}）+ ${imgNote} → ${ossKey}${up.status === 203 ? '（203 已落盘）' : ''}`
     })
@@ -355,7 +407,6 @@ export class SubmitJob {
       )
     }
 
-    const perKm = +(stats.distanceKm / Math.max(1, planned.length + 1)).toFixed(2)
     const pickDeclaredIndex = (startIdx, lat, lng) => {
       for (let i = Math.max(0, startIdx); i < pts.length; i++) {
         const d = Math.hypot(
@@ -371,6 +422,7 @@ export class SubmitJob {
       return hitIdx >= 0 ? pickDeclaredIndex(hitIdx, Number(c.lat), Number(c.lng)) : 0
     })
     const segSec = [0]
+    const segDist = [0]
     for (let i = 1; i < pts.length; i++) {
 //⁠​‌‌‌​​‌‌‍​‌‌​‌​​‌‍​‌‌​​‌‌‌‍​​‌​‌‌‌‌‍​​‌‌​​​‌‍​‌‌‌‌‌​​‍​​‌‌‌​​‌‍​​‌‌‌​​​‍​​‌‌​‌​‌‍​‌‌​​‌​​‍​​‌‌​‌‌​‍​‌‌​​‌‌​‍​‌‌​​‌​​‍​‌‌​​‌​‌‍​​‌‌​‌​‌‍​​‌‌‌​​‌‍​‌‌​​​‌​‍​​‌‌​‌‌​‍​​‌‌​‌​‌‍​​‌‌‌​​​‍​​‌‌‌​​​‍​​‌‌​​‌‌‍⁣
       const dm = Math.hypot(
@@ -379,18 +431,29 @@ export class SubmitJob {
       )
       const v = Math.max(0.5, Number(pts[i].s) || 3.1)
       segSec.push(segSec[i - 1] + dm / v)
+      segDist.push(segDist[i - 1] + dm)
     }
     const elapsedTrue = segSec[segSec.length - 1] || usedTime
     const scale = usedTime / elapsedTrue
+    const rawTotalM = segDist[segDist.length - 1] || 1
+    const distScale = (stats.distanceKm * 1000) / rawTotalM
     const absTimeOf = (idx) => {
       const t = startTs + Math.max(1, Math.round((segSec[Math.min(idx, segSec.length - 1)] || 0) * scale))
       return Math.min(endTs - 1, Math.max(startTs + 1, t))
     }
+    const maxLogKm = Math.max(0.05, +(stats.distanceKm - 0.02).toFixed(2))
+    const cumKmOf = (idx) => {
+      const rawKm = ((segDist[Math.min(idx, segDist.length - 1)] || 0) * distScale) / 1000
+      return Math.min(maxLogKm, Math.max(0.05, +rawKm.toFixed(2)))
+    }
+    let prevLogKm = 0.05
     const logData = planned.map((c, i) => {
       const idx = declaredAt[i]
       const f = pts[idx] || pts[0]
+      const dKm = Math.max(prevLogKm, cumKmOf(idx))
+      prevLogKm = dKm
       return {
-        distance: perKm,
+        distance: +dKm.toFixed(2),
         latitude: Number(Number(f.a).toFixed(6)),
         longtitude: Number(Number(f.o).toFixed(6)),
         point_id: Number(c.id) || 0,
@@ -398,6 +461,9 @@ export class SubmitJob {
       }
     })
     const recordStr = randomBytes(16).toString('hex')
+
+    let upstreamCounted = true
+    let upstreamFailReason = ''
 
     const stopOk = await this.step('stop', '结束跑步并结算（stopRunV278）', async () => {
       const params = {
@@ -407,15 +473,12 @@ export class SubmitJob {
         used_time: String(usedTime),
         game_id: String(rules?.zoneId || '1'),
         term_id: String(rules?.termId || '1'),
-        step_num: '0',
-        step_info: JSON.stringify({
-          interval: 60,
-          list: new Array(Math.max(1, Math.min(60, Math.round(usedTime / 60)))).fill(0),
-        }),
+        step_num: String(stepPlan.stepNum),
+        step_info: JSON.stringify(stepPlan.stepInfo),
         log_data: JSON.stringify(logData),
         record_file: ossKey || '',
         record_str: recordStr,
-        record_img: '',
+        record_img: recordImg || '',
         file_img: fileImg,
         newMobileDeviceId: '',
         is_running_area_valid: '1',
@@ -432,7 +495,15 @@ export class SubmitJob {
       if (r.status === 1) {
         const d = r.dec || {}
         const id = d.record_id || d.id || ''
+        if (id) {
+          this.recordId = String(id)
+          saveSubmittedImage(id, { fileImg, recordImg, ossKey })
+        }
         const counted = String(d.record_status ?? '1') === '1'
+        if (!counted) {
+          upstreamCounted = false
+          upstreamFailReason = d.record_failed_reason || '服务端判定该记录不计入有效成绩'
+        }
         const tail = counted
           ? '已计入有效次数'
           : `未计入：${d.record_failed_reason || '服务端未说明原因'}`
@@ -444,7 +515,7 @@ export class SubmitJob {
           spanSlack: timing.spanSlack,
           startNote,
         }
-        return `record_id=${id} ${d.distance ?? ''}km / ${d.time ?? ''}s · ${tail} · 起 ${new Date(startTs * 1000).toLocaleTimeString('zh-CN')} 止 ${new Date(endTs * 1000).toLocaleTimeString('zh-CN')}（用时 ${usedTime}s）`
+        return `record_id=${id} ${d.distance ?? ''}km / ${d.time ?? ''}s · 步数 ${stepPlan.stepNum}（均频 ${stepPlan.avgCadence}/分） · ${tail} · 起 ${new Date(startTs * 1000).toLocaleTimeString('zh-CN')} 止 ${new Date(endTs * 1000).toLocaleTimeString('zh-CN')}（用时 ${usedTime}s）`
       }
       if (r.status === 100) {
         const sent = [
@@ -466,8 +537,21 @@ export class SubmitJob {
       throw new Error(`${r.status} ${r.info || ''}`.trim())
     })
 
-    this.verdict = verdictOf(stats, cps, rules)
-    this.finish(stopOk, stopOk ? [] : ['结算接口未通过，本次未计入有效次数'])
+    const localVerdict = verdictOf(stats, cps, rules)
+    if (!stopOk) {
+      this.verdict = localVerdict
+      this.finish(false, ['结算接口未通过，本次未计入有效次数'])
+    } else if (!upstreamCounted) {
+      this.verdict = {
+        pass: false,
+        reasons: [`服务端未计入有效成绩：${upstreamFailReason}`, ...(localVerdict.reasons || [])],
+      }
+      this.state = 'done'
+      this.endedAt = Date.now()
+    } else {
+      this.verdict = localVerdict
+      this.finish(true, [])
+    }
   }
 
   finish (ok, reasons) {
@@ -481,6 +565,7 @@ export class SubmitJob {
       state: this.state,
       steps: this.steps,
       verdict: this.verdict,
+      recordId: this.recordId || undefined,
       submittedTrack: this.submittedTrack || null,
     }
   }
@@ -488,6 +573,19 @@ export class SubmitJob {
 
 export const jobs = new Map()
 export function createJob (payload) {
+  if (jobs.size >= 40) {
+    for (const [k, v] of jobs) {
+      if (v.state !== 'running') {
+        jobs.delete(k)
+        if (jobs.size < 40) break
+      }
+    }
+    while (jobs.size >= 40) {
+      const oldestKey = jobs.keys().next().value
+      if (oldestKey === undefined) break
+      jobs.delete(oldestKey)
+    }
+  }
   const id = 'sub_' + Math.random().toString(36).slice(2, 10)
   const job = new SubmitJob(id, payload)
   jobs.set(id, job)

@@ -6,6 +6,7 @@ import {
   type DemoSchool,
 } from '../lib/demo'
 import { analyzeTrack, haversine, trackLength, type Analysis, type TrackPoint } from './track'
+import { buildStepPlan } from '../lib/steps'
 import type {
   AdbConnectResult,
   DeviceRunCreated,
@@ -14,6 +15,8 @@ import type {
   DiagnosticItem,
   FridaDetail,
   HealthInfo,
+  ImageMode,
+  OverwriteThumbnailResponse,
   PreviewRequest,
   PreviewResponse,
   RecordDetail,
@@ -25,6 +28,7 @@ import type {
   SubmitStatus,
   SubmittedTrackSummary,
   Term,
+  ThumbnailPreviewResponse,
   TimeCheck,
   TokenScanResult,
   TrackBlock,
@@ -33,6 +37,9 @@ import type {
   TrackStats,
   Verdict,
   ZonePayload,
+  AutopilotConfig,
+  AutopilotStatus,
+  StartupScriptInfo,
 } from './types'
 
 const DT = 3
@@ -160,9 +167,31 @@ function generateTrack(opts: GenOptions, school: DemoSchool = currentDemoSchool(
   const rand = prng(opts.seed)
   const ph1 = rand() * Math.PI * 2
   const ph2 = rand() * Math.PI * 2
-  const cycles = pattern === 'intervals'
+  const ph3 = rand() * Math.PI * 2
+  const baseCycles = pattern === 'intervals'
     ? Math.max(3, Math.min(18, Math.round(opts.targetKm * 2)))
     : Math.max(2, Math.min(12, Math.round(opts.targetKm * 1.4)))
+  const c1 = Math.max(1.4, baseCycles * (0.68 + rand() * 0.68))
+  const c2 = c1 * (1.65 + rand() * 1.15)
+  const c3 = c1 * (2.9 + rand() * 1.7)
+  const w1 = 0.42 + rand() * 0.26
+  const w2 = 0.22 + rand() * 0.2
+  const w3 = Math.max(0.1, 1 - w1 - w2)
+  const surgeCenter = 0.18 + rand() * 0.64
+  const surgeWidth = 0.06 + rand() * 0.1
+  const surgeSign = rand() < 0.5 ? 1 : -1
+  const surgeAmp = 0.22 + rand() * 0.25
+  const intervalSharp = 1.9 + rand() * 1.5
+  const intervalSkew = (rand() - 0.5) * 0.42
+  const rawWave = (u: number): number => {
+    const s1 = Math.sin(u * Math.PI * 2 * c1 + ph1)
+    const s2 = Math.sin(u * Math.PI * 2 * c2 + ph2)
+    const s3 = Math.sin(u * Math.PI * 2 * c3 + ph3)
+    const bump = surgeSign * surgeAmp * Math.exp(-(((u - surgeCenter) / surgeWidth) ** 2))
+    return w1 * s1 + w2 * s2 + w3 * s3 + bump
+  }
+  let wavePeak = 0.001
+  for (let k = 0; k <= 80; k++) wavePeak = Math.max(wavePeak, Math.abs(rawWave(k / 80)))
   const estDuration = Math.max(30, targetM / targetBaseSpeed)
 
   const drawn = (opts.path || []).filter(
@@ -221,14 +250,13 @@ function generateTrack(opts: GenOptions, school: DemoSchool = currentDemoSchool(
     ou = 0.88 * ou + (rand() - 0.5) * 0.65
     let factor = 1
     if (pattern === 'intervals') {
-      const sq = Math.tanh(2.5 * Math.sin(u * Math.PI * 2 * cycles + ph1)) / Math.tanh(2.5)
+      const sq = Math.tanh(intervalSharp * (Math.sin(u * Math.PI * 2 * c1 + ph1) + intervalSkew)) / Math.tanh(intervalSharp)
       factor = 1 + varAmp * sq + 0.025 * ou
     } else if (pattern === 'smooth') {
-      const w = 0.72 * Math.sin(u * Math.PI * 2 * cycles + ph1) +
-        0.28 * Math.sin(u * Math.PI * 2 * cycles * 2.15 + ph2)
-      factor = 1 + varAmp * w + Math.min(0.06, varAmp * 0.2) * ou
+      const w = rawWave(u) / wavePeak
+      factor = 1 + varAmp * w * 0.92 + Math.min(0.08, varAmp * 0.25) * ou
     } else {
-      factor = 1 + 0.045 * Math.sin(u * Math.PI * 2 * 3 + ph1) + 0.02 * ou
+      factor = 1 + 0.045 * (0.55 * (rawWave(u) / wavePeak) + 0.45 * ou)
     }
     const taper = u < 0.025
       ? 0.92 + 0.08 * (u / 0.025)
@@ -523,10 +551,19 @@ function detailForId(id: string, school: DemoSchool = currentDemoSchool()): Reco
         title: '历史记录',
       }
 
+  const stepPlan = buildStepPlan({
+    points: track.points,
+    usedTime: track.stats.durationSec,
+    distanceKm: track.stats.distanceKm,
+    stepMode: 'auto',
+    seed,
+  })
+
   return {
     record: {
       ...record,
-      step_num: Math.round((track.stats.durationSec * 172) / 60),
+      step_num: stepPlan.stepNum,
+      step_info: stepPlan.stepInfo,
       run_zone_name: zoneNameOf(school),
     },
     track: {
@@ -573,11 +610,14 @@ function submitStatusOf(id: string): SubmitStatus {
       detail: i === SUBMIT_STEPS.length - 1 && !finished
         ? '等待响应…'
         : s.step === 'upload' && st
-          ? `变速轨迹已加密上传（${st.pointCount} 点 · 速度 ${st.minSpeed}~${st.maxSpeed} m/s），OSS 返回 204`
-          : s.detail,
+          ? `变速轨迹已加密上传（${st.pointCount} 点 · 速度 ${st.minSpeed}~${st.maxSpeed} m/s）${st.imageNote ? ' + ' + st.imageNote : ''}，OSS 返回 204`
+          : s.step === 'end' && st?.stepNum !== undefined
+            ? `endRun 返回记录 ID · 步数 ${st.stepNum}（均频 ${st.avgCadence ?? 0}/分）`
+            : s.detail,
       ms: s.ms,
     })),
     verdict: { pass: true, reasons: [] },
+    recordId: finished ? 'R260001' : undefined,
     submittedTrack: finished ? job?.submittedTrack : undefined,
   }
 }
@@ -763,11 +803,78 @@ const routes: Array<{ method: string; pattern: RegExp; handler: Handler }> = [
     },
   },
   {
+    method: 'POST',
+    pattern: /^\/api\/records\/([^/]+)\/thumbnail$/,
+    handler: (ctx) => {
+      const parts = ctx.pathname.split('/')
+      const id = decodeURIComponent(parts[parts.length - 2] ?? 'R260001')
+      const det = detailForId(id, schoolOf(ctx))
+      const mode: ImageMode = ctx.body.mode === 'custom' ? 'custom' : 'auto'
+      const objectKey = typeof ctx.body.objectKey === 'string' && ctx.body.objectKey.trim()
+        ? ctx.body.objectKey.trim()
+        : `Public/Upload/pic/run_photo_screenshotImage/2026-12-02/318/demo_${id}.png`
+
+      let previewDataUrl = typeof ctx.body.customFileImg === 'string' ? ctx.body.customFileImg : ''
+      if (mode === 'auto' || !previewDataUrl) {
+        const w = 420; const h = 420
+        const canvas = document.createElement('canvas')
+        canvas.width = w; canvas.height = h
+        const g = canvas.getContext('2d')
+        const pts = det.track.points
+        if (g && pts.length >= 2) {
+          g.fillStyle = '#f4f3ef'; g.fillRect(0, 0, w, h)
+          g.strokeStyle = '#e5e7eb'; g.lineWidth = 1
+          for (let k = 0; k <= w; k += 42) {
+            g.beginPath(); g.moveTo(k, 0); g.lineTo(k, h); g.stroke()
+            g.beginPath(); g.moveTo(0, k); g.lineTo(w, k); g.stroke()
+          }
+          const lats = pts.map((p) => p.a); const lngs = pts.map((p) => p.o)
+          const minLat = Math.min(...lats); const maxLat = Math.max(...lats)
+          const minLng = Math.min(...lngs); const maxLng = Math.max(...lngs)
+          const pad = 42
+          const spanLat = Math.max(1e-5, maxLat - minLat)
+          const spanLng = Math.max(1e-5, maxLng - minLng)
+          const scale = Math.min((w - pad * 2) / spanLng, (h - pad * 2) / spanLat)
+          const ox = (w - spanLng * scale) / 2; const oy = (h - spanLat * scale) / 2
+          const sx = (lo: number) => ox + (lo - minLng) * scale
+          const sy = (la: number) => h - (oy + (la - minLat) * scale)
+          g.lineCap = 'round'; g.lineJoin = 'round'
+          g.strokeStyle = '#20c659'; g.lineWidth = 4.2
+          g.beginPath()
+          pts.forEach((p, idx) => { if (idx === 0) g.moveTo(sx(p.o), sy(p.a)); else g.lineTo(sx(p.o), sy(p.a)) })
+          g.stroke()
+        }
+        previewDataUrl = canvas.toDataURL('image/png')
+      }
+      const publicUrl = `https://data.lptiyu.com/${objectKey}`
+      return clone<OverwriteThumbnailResponse>({
+        replaced: true,
+        mode,
+        objectKey,
+        source: 'demo',
+        publicUrl,
+        cacheBustUrl: previewDataUrl,
+        status: 200,
+        bytes: Math.round((previewDataUrl.length * 3) / 4),
+        previewDataUrl,
+      })
+    },
+  },
+  {
     method: 'GET',
     pattern: /^\/api\/records\/([^/]+)$/,
     handler: (ctx) => {
       const id = decodeURIComponent(ctx.pathname.split('/').pop() ?? '')
-      return clone<RecordDetail>(detailForId(id, schoolOf(ctx)))
+      const det = detailForId(id, schoolOf(ctx))
+      const objectKey = `Public/Upload/pic/run_photo_screenshotImage/2026-12-02/318/demo_${id}.png`
+      return clone<RecordDetail>({
+        ...det,
+        thumbnail: {
+          objectKey,
+          publicUrl: `https://data.lptiyu.com/${objectKey}`,
+          source: 'demo',
+        },
+      })
     },
   },
   {
@@ -808,18 +915,90 @@ const routes: Array<{ method: string; pattern: RegExp; handler: Handler }> = [
         school,
       )
       const timeCheck = mockTimeCheck(startAt, track.stats.durationSec, body.startMode === 'at' ? 'at' : 'now')
+      const stepPlan = buildStepPlan({
+        points: track.points,
+        usedTime: track.stats.durationSec,
+        distanceKm: track.stats.distanceKm,
+        stepMode: body.stepMode ?? 'auto',
+        customSteps: body.customSteps ?? null,
+        cadenceOffset: body.cadenceOffset ?? 0,
+        seed,
+      })
       const resp: PreviewResponse = {
         points: track.points,
         checkpoints: track.checkpoints,
         stats: track.stats,
         diagnostics: track.diagnostics,
         verdict: buildVerdict(track.diagnostics),
+        seed,
         baseSpeed: track.baseSpeed,
         speedPattern: track.speedPattern,
         speedVariancePct: track.speedVariancePct,
+        stepPlan,
         timeCheck,
       }
       return clone<PreviewResponse>(resp)
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/track\/thumbnail$/,
+    handler: ({ body }) => {
+      const pts = (Array.isArray(body.points) ? body.points : []) as TrackPointDTO[]
+      const cps = (Array.isArray(body.checkpoints) ? body.checkpoints : []) as TrackCheckpoint[]
+      const w = Math.min(640, Math.max(240, Number(body.width) || 420))
+      const h = Math.min(640, Math.max(240, Number(body.height) || 420))
+      const canvas = document.createElement('canvas')
+      canvas.width = w
+      canvas.height = h
+      const g = canvas.getContext('2d')
+      if (g && pts.length >= 2) {
+        g.fillStyle = '#f4f3ef'
+        g.fillRect(0, 0, w, h)
+        g.strokeStyle = '#e5e7eb'
+        g.lineWidth = 1
+        for (let k = 0; k <= w; k += 42) {
+          g.beginPath(); g.moveTo(k, 0); g.lineTo(k, h); g.stroke()
+          g.beginPath(); g.moveTo(0, k); g.lineTo(w, k); g.stroke()
+        }
+        const lats = pts.map((p) => p.a)
+        const lngs = pts.map((p) => p.o)
+        const minLat = Math.min(...lats); const maxLat = Math.max(...lats)
+        const minLng = Math.min(...lngs); const maxLng = Math.max(...lngs)
+        const pad = 42
+        const spanLat = Math.max(1e-5, maxLat - minLat)
+        const spanLng = Math.max(1e-5, maxLng - minLng)
+        const scale = Math.min((w - pad * 2) / spanLng, (h - pad * 2) / spanLat)
+        const ox = (w - spanLng * scale) / 2
+        const oy = (h - spanLat * scale) / 2
+        const sx = (lo: number) => ox + (lo - minLng) * scale
+        const sy = (la: number) => h - (oy + (la - minLat) * scale)
+        g.lineCap = 'round'; g.lineJoin = 'round'
+        g.strokeStyle = '#149442'; g.lineWidth = 5.4
+        g.beginPath()
+        pts.forEach((p, idx) => { if (idx === 0) g.moveTo(sx(p.o), sy(p.a)); else g.lineTo(sx(p.o), sy(p.a)) })
+        g.stroke()
+        g.strokeStyle = '#20c659'; g.lineWidth = 4
+        g.stroke()
+        const drawDot = (x: number, y: number, r: number, color: string) => {
+          g.fillStyle = '#ffffff'; g.beginPath(); g.arc(x, y, r + 1.5, 0, Math.PI * 2); g.fill()
+          g.fillStyle = color; g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill()
+          g.fillStyle = '#ffffff'; g.beginPath(); g.arc(x, y, r * 0.36, 0, Math.PI * 2); g.fill()
+        }
+        cps.filter((c) => c.hit).forEach((c) => drawDot(sx(c.lng), sy(c.lat), 5.6, '#16a34a'))
+        drawDot(sx(pts[0].o), sy(pts[0].a), 6.4, '#15803d')
+        drawDot(sx(pts[pts.length - 1].o), sy(pts[pts.length - 1].a), 6.4, '#10b981')
+      }
+      const dataUrl = canvas.toDataURL('image/png')
+      return clone<ThumbnailPreviewResponse>({
+        dataUrl,
+        bytes: Math.round((dataUrl.length * 3) / 4),
+        width: w,
+        height: h,
+        zoom: 16,
+        tilesOk: 4,
+        tilesTotal: 4,
+      })
     },
   },
   {
@@ -829,9 +1008,14 @@ const routes: Array<{ method: string; pattern: RegExp; handler: Handler }> = [
       const createdAt = Date.now()
       const submitId = `sub_${createdAt.toString(36)}_${submissions.size.toString(36)}`
       const submitted = body.submittedTrack as SubmittedTrackSummary | undefined
+      const mode: ImageMode = body.imageMode === 'custom' ? 'custom' : 'auto'
+      const hasCustom = typeof body.customFileImg === 'string' && body.customFileImg.startsWith('data:image/')
+      const hasRec = typeof body.customRecordImg === 'string' && body.customRecordImg.startsWith('data:image/')
+      const imageNote = (mode === 'custom' && hasCustom ? '自定义缩略图已上传' : '自动合成地图缩略图已上传') +
+        (hasRec ? ' + 附加运动照片已上传' : '')
       submissions.set(submitId, {
         createdAt,
-        submittedTrack: submitted ? clone(submitted) : undefined,
+        submittedTrack: submitted ? clone({ ...submitted, imageMode: mode, imageNote }) : undefined,
       })
       return clone<SubmitCreated>({ submitId })
     },
@@ -943,7 +1127,139 @@ const routes: Array<{ method: string; pattern: RegExp; handler: Handler }> = [
     pattern: /^\/api\/health$/,
     handler: () => ({ ok: true, version: '1.4.0-demo' }) as HealthInfo,
   },
+  {
+    method: 'GET',
+    pattern: /^\/api\/autopilot$/,
+    handler: () => clone<AutopilotStatus>(demoAutopilotState()),
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/autopilot\/config$/,
+    handler: (ctx) => {
+      const b = ctx.body as Partial<AutopilotConfig>
+      demoAutopilot = {
+        ...demoAutopilot,
+        ...b,
+        radar: { ...demoAutopilot.radar, ...(b.radar ?? {}) },
+      }
+      demoAutopilotLogs.unshift({
+        id: `demo_${Date.now()}`,
+        at: new Date().toISOString(),
+        level: 'info',
+        tag: '演示模式',
+        msg: demoAutopilot.enabled ? '已开启每日托管配置（演示）' : '已更新并保存托管配置（演示）',
+      })
+      return clone<AutopilotStatus>(demoAutopilotState())
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/autopilot\/trigger$/,
+    handler: (ctx) => {
+      const mode = String(ctx.body.mode || 'check_rules')
+      demoAutopilotLogs.unshift({
+        id: `demo_${Date.now()}`,
+        at: new Date().toISOString(),
+        level: mode === 'radar_probe' ? 'ok' : 'info',
+        tag: mode === 'radar_probe' ? '配额雷达' : mode === 'daily' ? '每日托管' : '规则检查',
+        msg:
+          mode === 'radar_probe'
+            ? '演示：雷达试探第 2 次配额模拟通过'
+            : mode === 'daily'
+              ? '演示：已模拟生成今日花样轨迹并提交'
+              : '演示：当前跑区 06:00 ~ 22:30，已有效 5 次',
+        recordId: mode !== 'check_rules' ? 'R260001' : undefined,
+      })
+      return clone<AutopilotStatus>(demoAutopilotState())
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/api\/autopilot\/startup-script$/,
+    handler: () =>
+      clone<StartupScriptInfo>({
+        filename: 'lepao-autostart.vbs',
+        content: 'Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.Run "lepao.exe", 0, False\r\n',
+        startupFolderHint: 'Win + R 输入 shell:startup 回车，把 .vbs 文件拖进去即可开机后台运行',
+      }),
+  },
 ]
+
+let demoAutopilot: AutopilotConfig = {
+  enabled: false,
+  windowStart: '19:00',
+  windowEnd: '20:30',
+  catchUpDeadline: '22:00',
+  goalValidRuns: 30,
+  endDate: '2026-12-27',
+  minKm: 2.6,
+  maxKm: 3.3,
+  minSpeed: 2.85,
+  maxSpeed: 3.45,
+  patterns: ['smooth', 'intervals'],
+  stepStyle: 'auto',
+  autoRefreshSession: true,
+  radar: {
+    enabled: true,
+    startDate: '2026-12-14',
+    probeWindowStart: '21:00',
+    probeWindowEnd: '22:00',
+    minGapMinutes: 90,
+    probeFrequency: 'every_2_days',
+  },
+}
+
+const demoAutopilotLogs: AutopilotStatus['logs'] = [
+  {
+    id: 'demo_init',
+    at: new Date().toISOString(),
+    level: 'info',
+    tag: '演示模式',
+    msg: '等待用户开启每日自动花样托管与配额雷达',
+  },
+]
+
+function demoAutopilotState(): AutopilotStatus {
+  const now = new Date()
+  const key = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+  return {
+    config: demoAutopilot,
+    radarState: {
+      detectedOpen: false,
+      lastProbedDate: '',
+      passiveMultiHint: '',
+      lastRuleCheckAt: new Date().toISOString(),
+    },
+    todayPlan: {
+      dateKey: key,
+      primaryMinute: 19 * 60 + 42,
+      primaryClock: '19:42',
+      primaryDone: false,
+      primaryRecordId: '',
+      primaryNote: '',
+      radarMinute: 21 * 60 + 26,
+      radarClock: '21:26',
+      radarDone: false,
+      radarRecordId: '',
+      radarNote: '',
+    },
+    quotaSnapshot: {
+      checkedAt: new Date().toISOString(),
+      totalValidRuns: 5,
+      totalValidKm: 13.84,
+      todayValidCount: 0,
+      todayTotalCount: 0,
+      lastTodayEndTs: 0,
+      zoneName: '演示跑区',
+      openWindow: '06:00 ~ 22:30',
+      explicitDailyMax: 1,
+    },
+    logs: demoAutopilotLogs.slice(0, 30),
+    running: false,
+    activeJobId: '',
+    port: 8787,
+  }
+}
 
 export function mockResolve<T>(
   method: string,
